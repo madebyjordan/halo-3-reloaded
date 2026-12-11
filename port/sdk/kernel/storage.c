@@ -185,7 +185,7 @@ static int port_resolve_data_root(char base[PORT_STORAGE_PATH])
     return 0;
 }
 
-int port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH])
+int PORT_MS_ABI port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH])
 {
     char base[PORT_STORAGE_PATH];
     if (name == 0 || name[0] == 0 || !port_resolve_data_root(base) ||

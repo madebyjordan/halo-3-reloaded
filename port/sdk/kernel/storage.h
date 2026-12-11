@@ -28,7 +28,7 @@ unsigned int PORT_MS_ABI port_storage_rename_replace(const char *xbox_from, cons
 // of the cache0 / cache1 drives, which the game may format), the directory created. For files the port keeps for
 // itself, such as the renderer's pipeline cache. A name may hold directories ("profiles/<xuid>/achievements.bin"), which
 // are created. Returns 1, or 0 when there is no data directory or the path is too long.
-int port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH]);
+int PORT_MS_ABI port_storage_data_file(const char *name, char host_path[PORT_STORAGE_PATH]);
 // Whole-file access to the files of the data directory (port_storage_data_file). Each returns 0 (ERROR_SUCCESS) or a
 // Win32 error. Read: *size the file's length; ERROR_FILE_NOT_FOUND when there is none, ERROR_INSUFFICIENT_BUFFER when it
 // holds more than `capacity` bytes. Write replaces the file atomically and durably (<name>.tmp, flushed, renamed over
