@@ -928,7 +928,7 @@ int port_live_user_enabled(unsigned int user_index)
            __atomic_load_n(&g_live.users[user_index].enabled, __ATOMIC_ACQUIRE);
 }
 
-int port_live_user_signed_in(unsigned int user_index)
+PORT_MS_ABI int port_live_user_signed_in(unsigned int user_index)
 {
     return user_index < 4 && port_live_enabled() &&
            __atomic_load_n(&g_live.users[user_index].signed_in, __ATOMIC_ACQUIRE);

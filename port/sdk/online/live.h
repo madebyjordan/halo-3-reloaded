@@ -90,7 +90,7 @@ PORT_MS_ABI void port_live_cleanup(void);
 PORT_MS_ABI unsigned long long port_live_xuid(void);
 PORT_MS_ABI const char *port_live_gamertag(void);
 int port_live_user_enabled(unsigned int user_index);
-int port_live_user_signed_in(unsigned int user_index);
+PORT_MS_ABI int port_live_user_signed_in(unsigned int user_index);
 int port_live_user_connecting(unsigned int user_index);
 unsigned long long port_live_user_xuid(unsigned int user_index);
 const char *port_live_user_gamertag(unsigned int user_index);
