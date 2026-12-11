@@ -67,8 +67,8 @@ struct s_vulkan_occlusion_record {
     uint32_t slot_count;
 };
 
-#define VULKAN_GPU_PASS_TRACE_QUERIES 256u
-#define VULKAN_GPU_PASS_TRACE_MAX_SPANS 120u
+#define VULKAN_GPU_PASS_TRACE_QUERIES 1024u
+#define VULKAN_GPU_PASS_TRACE_MAX_SPANS 500u
 struct s_vulkan_gpu_pass_span {
     const char *kind;
     uint32_t w, h, fmt, draws;
