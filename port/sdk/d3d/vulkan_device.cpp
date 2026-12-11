@@ -16917,6 +16917,19 @@ void xenos_draw_tessellated(s_draw_geometry draw, uint64_t dirty_mask, uint32_t 
     [[clang::uninitialized]] xe_system sys; // written whole by xe_system_fill
     xe_system_fill(draw.packet, &sys);
     sys.vertex[0] = (uint32_t)base_patch; // the patch index the shader sees: gl_PrimitiveID + VGT_INDX_OFFSET
+    // HALO3_WATER_TESS_MAX=N (1..15): water tessellated to at most level N. Each tessellated vertex runs the whole
+    // translated water vertex shader; at the retail 15 one water draw took 39 ms on a GCN1 card.
+    static const float level_cap = []() {
+        uint32_t n = 0;
+        if (const char *setting = getenv("HALO3_WATER_TESS_MAX"))
+            for (const char *c = setting; *c >= '0' && *c <= '9' && n < 100u; c++)
+                n = n * 10u + (uint32_t)(*c - '0');
+        return n >= 1u && n < 15u ? (float)n : 0.0f;
+    }();
+    if (level_cap != 0.0f) {
+        maximum_level = maximum_level < level_cap ? maximum_level : level_cap;
+        minimum_level = minimum_level < maximum_level ? minimum_level : maximum_level;
+    }
     sys.tessellation[0] = minimum_level + 1.0f;
     sys.tessellation[1] = maximum_level + 1.0f;
     // the factor bytes' order: what the Xenos wrote into exported memory (the factor pass's stream constant: GPUENDIAN_8IN32,
