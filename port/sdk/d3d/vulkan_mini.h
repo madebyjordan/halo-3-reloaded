@@ -76,6 +76,13 @@ extern "C" {
 #define VK_KHR_WAYLAND_SURFACE_EXTENSION_NAME   "VK_KHR_wayland_surface"
 #define VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME  "VK_EXT_headless_surface"
 #define VK_EXT_DEBUG_UTILS_EXTENSION_NAME       "VK_EXT_debug_utils"
+/* Vulkan 1.2 devices: what 1.3 has in core */
+#define VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME "VK_KHR_dynamic_rendering"
+#define VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME "VK_KHR_synchronization2"
+#define VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME "VK_EXT_extended_dynamic_state"
+#define VK_EXT_EXTENDED_DYNAMIC_STATE_2_EXTENSION_NAME "VK_EXT_extended_dynamic_state2"
+#define VK_EXT_SHADER_DEMOTE_TO_HELPER_INVOCATION_EXTENSION_NAME "VK_EXT_shader_demote_to_helper_invocation"
+#define VK_EXT_IMAGE_ROBUSTNESS_EXTENSION_NAME  "VK_EXT_image_robustness"
 
 #if defined(__LP64__) || defined(_WIN64) || (defined(__x86_64__) && !defined(__ILP32__)) || defined(_M_X64) || \
     defined(__aarch64__) || defined(__powerpc64__) || (defined(__riscv) && __riscv_xlen == 64)
@@ -121,6 +128,7 @@ VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkShaderModule)
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkPipelineCache)
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkPipelineLayout)
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkRenderPass)
+VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkFramebuffer)
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkPipeline)
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkDescriptorSetLayout)
 VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkSampler)
@@ -168,6 +176,11 @@ typedef VkFlags VkDescriptorSetLayoutCreateFlags;
 typedef VkFlags VkDeviceCreateFlags;
 typedef VkFlags VkDeviceQueueCreateFlags;
 typedef VkFlags VkFenceCreateFlags;
+typedef VkFlags VkFramebufferCreateFlags;
+#define VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT 0x00000001u
+typedef VkFlags VkAttachmentDescriptionFlags;
+typedef VkFlags VkRenderPassCreateFlags;
+typedef VkFlags VkSubpassDescriptionFlags;
 typedef VkFlags VkQueryPoolCreateFlags;
 typedef VkFlags VkQueryControlFlags;
 typedef VkFlags VkQueryResultFlags;
@@ -284,10 +297,13 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO = 34,
     VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET = 35,
     VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET = 36,
+    VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO = 37,
+    VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO = 38,
     VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO = 39,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO = 40,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO = 41,
     VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO = 42,
+    VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO = 43,
     VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44,
     VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45,
     VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46,
@@ -327,6 +343,16 @@ typedef enum VkStructureType {
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT = 1000320000,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT = 1000320001,
     VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT = 1000320002,
+    /* Vulkan 1.2 devices: the extensions of what 1.3 has in core, and imageless framebuffers (core 1.2) */
+    VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO = 1000108001,
+    VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENT_IMAGE_INFO = 1000108002,
+    VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO = 1000108003,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES = 1000044003,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES = 1000314007,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT = 1000267000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT = 1000377000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES = 1000276000,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES = 1000335000,
     VK_STRUCTURE_TYPE_MAX_ENUM = 0x7FFFFFFF
 } VkStructureType;
 
@@ -2148,6 +2174,144 @@ typedef struct VkRenderingInfo {
     const VkRenderingAttachmentInfo*    pStencilAttachment;
 } VkRenderingInfo;
 
+/* Render passes and imageless framebuffers (core 1.2): the dynamic rendering fallback on Vulkan 1.2 devices without
+ * VK_KHR_dynamic_rendering (vulkan_backend.cpp, begin_rendering_native). */
+typedef enum VkSubpassContents {
+    VK_SUBPASS_CONTENTS_INLINE = 0,
+    VK_SUBPASS_CONTENTS_MAX_ENUM = 0x7FFFFFFF
+} VkSubpassContents;
+
+typedef struct VkSubpassDependency VkSubpassDependency; /* passed as NULL */
+
+typedef struct VkAttachmentDescription {
+    VkAttachmentDescriptionFlags    flags;
+    VkFormat                        format;
+    VkSampleCountFlagBits           samples;
+    VkAttachmentLoadOp              loadOp;
+    VkAttachmentStoreOp             storeOp;
+    VkAttachmentLoadOp              stencilLoadOp;
+    VkAttachmentStoreOp             stencilStoreOp;
+    VkImageLayout                   initialLayout;
+    VkImageLayout                   finalLayout;
+} VkAttachmentDescription;
+
+typedef struct VkAttachmentReference {
+    uint32_t         attachment;
+    VkImageLayout    layout;
+} VkAttachmentReference;
+
+typedef struct VkSubpassDescription {
+    VkSubpassDescriptionFlags       flags;
+    VkPipelineBindPoint             pipelineBindPoint;
+    uint32_t                        inputAttachmentCount;
+    const VkAttachmentReference*    pInputAttachments;
+    uint32_t                        colorAttachmentCount;
+    const VkAttachmentReference*    pColorAttachments;
+    const VkAttachmentReference*    pResolveAttachments;
+    const VkAttachmentReference*    pDepthStencilAttachment;
+    uint32_t                        preserveAttachmentCount;
+    const uint32_t*                 pPreserveAttachments;
+} VkSubpassDescription;
+
+typedef struct VkRenderPassCreateInfo {
+    VkStructureType                   sType;
+    const void*                       pNext;
+    VkRenderPassCreateFlags           flags;
+    uint32_t                          attachmentCount;
+    const VkAttachmentDescription*    pAttachments;
+    uint32_t                          subpassCount;
+    const VkSubpassDescription*       pSubpasses;
+    uint32_t                          dependencyCount;
+    const VkSubpassDependency*        pDependencies;
+} VkRenderPassCreateInfo;
+
+typedef struct VkFramebufferCreateInfo {
+    VkStructureType             sType;
+    const void*                 pNext;
+    VkFramebufferCreateFlags    flags;
+    VkRenderPass                renderPass;
+    uint32_t                    attachmentCount;
+    const VkImageView*          pAttachments;
+    uint32_t                    width;
+    uint32_t                    height;
+    uint32_t                    layers;
+} VkFramebufferCreateInfo;
+
+typedef struct VkFramebufferAttachmentImageInfo {
+    VkStructureType       sType;
+    const void*           pNext;
+    VkImageCreateFlags    flags;
+    VkImageUsageFlags     usage;
+    uint32_t              width;
+    uint32_t              height;
+    uint32_t              layerCount;
+    uint32_t              viewFormatCount;
+    const VkFormat*       pViewFormats;
+} VkFramebufferAttachmentImageInfo;
+
+typedef struct VkFramebufferAttachmentsCreateInfo {
+    VkStructureType                            sType;
+    const void*                                pNext;
+    uint32_t                                   attachmentImageInfoCount;
+    const VkFramebufferAttachmentImageInfo*    pAttachmentImageInfos;
+} VkFramebufferAttachmentsCreateInfo;
+
+typedef struct VkRenderPassBeginInfo {
+    VkStructureType        sType;
+    const void*            pNext;
+    VkRenderPass           renderPass;
+    VkFramebuffer          framebuffer;
+    VkRect2D               renderArea;
+    uint32_t               clearValueCount;
+    const VkClearValue*    pClearValues;
+} VkRenderPassBeginInfo;
+
+typedef struct VkRenderPassAttachmentBeginInfo {
+    VkStructureType       sType;
+    const void*           pNext;
+    uint32_t              attachmentCount;
+    const VkImageView*    pAttachments;
+} VkRenderPassAttachmentBeginInfo;
+
+/* The features of Vulkan 1.3 core as their own structures (the extensions of a 1.2 device; same sType values). */
+typedef struct VkPhysicalDeviceDynamicRenderingFeatures {
+    VkStructureType    sType;
+    void*              pNext;
+    VkBool32           dynamicRendering;
+} VkPhysicalDeviceDynamicRenderingFeatures;
+
+typedef struct VkPhysicalDeviceSynchronization2Features {
+    VkStructureType    sType;
+    void*              pNext;
+    VkBool32           synchronization2;
+} VkPhysicalDeviceSynchronization2Features;
+
+typedef struct VkPhysicalDeviceExtendedDynamicStateFeaturesEXT {
+    VkStructureType    sType;
+    void*              pNext;
+    VkBool32           extendedDynamicState;
+} VkPhysicalDeviceExtendedDynamicStateFeaturesEXT;
+
+typedef struct VkPhysicalDeviceExtendedDynamicState2FeaturesEXT {
+    VkStructureType    sType;
+    void*              pNext;
+    VkBool32           extendedDynamicState2;
+    VkBool32           extendedDynamicState2LogicOp;
+    VkBool32           extendedDynamicState2PatchControlPoints;
+} VkPhysicalDeviceExtendedDynamicState2FeaturesEXT;
+
+typedef struct VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures {
+    VkStructureType    sType;
+    void*              pNext;
+    VkBool32           shaderDemoteToHelperInvocation;
+} VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures;
+
+typedef struct VkPhysicalDeviceImageRobustnessFeatures {
+    VkStructureType    sType;
+    void*              pNext;
+    VkBool32           robustImageAccess;
+} VkPhysicalDeviceImageRobustnessFeatures;
+
 typedef struct VkMemoryBarrier {
     VkStructureType    sType;
     const void*        pNext;
@@ -2544,14 +2708,21 @@ typedef void (VKAPI_PTR *PFN_vkDestroySwapchainKHR)(VkDevice device, VkSwapchain
 typedef VkResult (VKAPI_PTR *PFN_vkGetSwapchainImagesKHR)(VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages);
 typedef VkResult (VKAPI_PTR *PFN_vkAcquireNextImageKHR)(VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex);
 typedef VkResult (VKAPI_PTR *PFN_vkQueuePresentKHR)(VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
+typedef VkResult (VKAPI_PTR *PFN_vkCreateRenderPass)(VkDevice device, const VkRenderPassCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass);
+typedef void (VKAPI_PTR *PFN_vkDestroyRenderPass)(VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks* pAllocator);
+typedef VkResult (VKAPI_PTR *PFN_vkCreateFramebuffer)(VkDevice device, const VkFramebufferCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFramebuffer);
+typedef void (VKAPI_PTR *PFN_vkDestroyFramebuffer)(VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks* pAllocator);
+typedef void (VKAPI_PTR *PFN_vkCmdBeginRenderPass)(VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin, VkSubpassContents contents);
+typedef void (VKAPI_PTR *PFN_vkCmdEndRenderPass)(VkCommandBuffer commandBuffer);
 
 /* ---- function table ----
  * Every entry point the backend calls, by the level it is loaded at:
  *   global    vkGetInstanceProcAddr(NULL, name), before an instance exists;
  *   instance  vkGetInstanceProcAddr(instance, name); the _OPTIONAL ones belong to extensions (NULL when the
  *             extension is not enabled);
- *   device    vkGetDeviceProcAddr(device, name), core 1.3 (vkCmdBeginRendering, vkQueueSubmit2, ...); the
- *             _OPTIONAL ones belong to VK_KHR_swapchain. */
+ *   device    vkGetDeviceProcAddr(device, name); the _OPTIONAL ones belong to VK_KHR_swapchain and other extensions;
+ *             the _PROMOTED ones are core 1.3 (vkCmdBeginRendering, vkQueueSubmit2, ...), on a 1.2 device the same
+ *             command of the extension they came from (name + suffix; NULL when it is not enabled). */
 
 #define VULKAN_MINI_GLOBAL_FUNCTIONS(X) \
     X(vkCreateInstance) \
@@ -2592,7 +2763,6 @@ typedef VkResult (VKAPI_PTR *PFN_vkQueuePresentKHR)(VkQueue queue, const VkPrese
     X(vkDeviceWaitIdle) \
     X(vkQueueWaitIdle) \
     X(vkQueueSubmit) \
-    X(vkQueueSubmit2) \
     X(vkCreateCommandPool) \
     X(vkDestroyCommandPool) \
     X(vkResetCommandPool) \
@@ -2646,13 +2816,15 @@ typedef VkResult (VKAPI_PTR *PFN_vkQueuePresentKHR)(VkQueue queue, const VkPrese
     X(vkCreateGraphicsPipelines) \
     X(vkCreateComputePipelines) \
     X(vkDestroyPipeline) \
-    X(vkCmdBeginRendering) \
-    X(vkCmdEndRendering) \
+    X(vkCreateRenderPass) \
+    X(vkDestroyRenderPass) \
+    X(vkCreateFramebuffer) \
+    X(vkDestroyFramebuffer) \
+    X(vkCmdBeginRenderPass) \
+    X(vkCmdEndRenderPass) \
     X(vkCmdPipelineBarrier) \
-    X(vkCmdPipelineBarrier2) \
     X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) \
-    X(vkCmdBindVertexBuffers2) \
     X(vkCmdBindIndexBuffer) \
     X(vkCmdDraw) \
     X(vkCmdDrawIndexed) \
@@ -2663,15 +2835,6 @@ typedef VkResult (VKAPI_PTR *PFN_vkQueuePresentKHR)(VkQueue queue, const VkPrese
     X(vkCmdSetStencilCompareMask) \
     X(vkCmdSetStencilWriteMask) \
     X(vkCmdSetStencilReference) \
-    X(vkCmdSetCullMode) \
-    X(vkCmdSetFrontFace) \
-    X(vkCmdSetDepthTestEnable) \
-    X(vkCmdSetDepthWriteEnable) \
-    X(vkCmdSetDepthCompareOp) \
-    X(vkCmdSetDepthBoundsTestEnable) \
-    X(vkCmdSetStencilTestEnable) \
-    X(vkCmdSetStencilOp) \
-    X(vkCmdSetDepthBiasEnable) \
     X(vkCmdCopyBuffer) \
     X(vkCmdCopyBufferToImage) \
     X(vkCmdCopyImageToBuffer) \
@@ -2699,7 +2862,27 @@ typedef VkResult (VKAPI_PTR *PFN_vkQueuePresentKHR)(VkQueue queue, const VkPrese
     X(vkCmdWriteTimestamp) \
     X(vkGetImageMemoryRequirements2)
 
+/* X(core 1.3 name, suffix of the extension's alias): VK_KHR_synchronization2, VK_KHR_dynamic_rendering,
+ * VK_EXT_extended_dynamic_state (required: vkCmdBindVertexBuffers2 and the dynamic vertex stride), and
+ * VK_EXT_extended_dynamic_state2 (vkCmdSetDepthBiasEnable, pipeline libraries only). */
+#define VULKAN_MINI_DEVICE_PROMOTED_FUNCTIONS(X) \
+    X(vkQueueSubmit2, KHR) \
+    X(vkCmdPipelineBarrier2, KHR) \
+    X(vkCmdBeginRendering, KHR) \
+    X(vkCmdEndRendering, KHR) \
+    X(vkCmdBindVertexBuffers2, EXT) \
+    X(vkCmdSetCullMode, EXT) \
+    X(vkCmdSetFrontFace, EXT) \
+    X(vkCmdSetDepthTestEnable, EXT) \
+    X(vkCmdSetDepthWriteEnable, EXT) \
+    X(vkCmdSetDepthCompareOp, EXT) \
+    X(vkCmdSetDepthBoundsTestEnable, EXT) \
+    X(vkCmdSetStencilTestEnable, EXT) \
+    X(vkCmdSetStencilOp, EXT) \
+    X(vkCmdSetDepthBiasEnable, EXT)
+
 #define VULKAN_MINI_DECLARE_FUNCTION(name) PFN_##name name;
+#define VULKAN_MINI_DECLARE_PROMOTED_FUNCTION(name, suffix) PFN_##name name;
 
 /* The loaded entry points (see vulkan_backend.cpp for the loader). */
 struct s_vulkan_functions {
@@ -2709,6 +2892,7 @@ struct s_vulkan_functions {
     VULKAN_MINI_INSTANCE_OPTIONAL_FUNCTIONS(VULKAN_MINI_DECLARE_FUNCTION)
     VULKAN_MINI_DEVICE_FUNCTIONS(VULKAN_MINI_DECLARE_FUNCTION)
     VULKAN_MINI_DEVICE_OPTIONAL_FUNCTIONS(VULKAN_MINI_DECLARE_FUNCTION)
+    VULKAN_MINI_DEVICE_PROMOTED_FUNCTIONS(VULKAN_MINI_DECLARE_PROMOTED_FUNCTION)
 };
 
 #ifdef __cplusplus

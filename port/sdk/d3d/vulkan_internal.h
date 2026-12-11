@@ -297,6 +297,44 @@ struct s_vulkan_bindless {
     s_vulkan_bindless_binding bindings[5];
 };
 
+/* ABI 7's set 2 of the buffers a draw binds (vulkan_cmd_bind_xenos_memory): draws of a frame binding the same buffers
+ * share the frame's transient set. Direct-mapped by the buffers' hash. */
+#define VULKAN_MEMORY_SET_CACHE 64u
+#define VULKAN_MEMORY_SET_BUFFERS (XE_D3D12_VERTEX_STREAMS + XE_D3D12_MEMEXPORT_BUFFERS)
+struct s_vulkan_memory_set {
+    VkBuffer buffers[VULKAN_MEMORY_SET_BUFFERS]; /* streams, then exports */
+    VkDescriptorSetLayout layout;
+    VkDescriptorSet set;
+    uint32_t frame_serial;   /* the recording its set was allocated in (0: none) */
+};
+
+/* The dynamic rendering fallback (vulkan_backend.cpp, begin_rendering_native): render passes by formats and load ops,
+ * imageless framebuffers by render pass, size and attachment descriptions; both kept for the device's life. */
+#define VULKAN_RENDER_PASS_ATTACHMENTS (VULKAN_MAX_COLOR_ATTACHMENTS + 1u) /* colors, then depth / stencil */
+struct s_vulkan_render_pass_entry {
+    uint32_t formats[VULKAN_RENDER_PASS_ATTACHMENTS]; /* VkFormat; VK_FORMAT_UNDEFINED: unused */
+    uint32_t color_count;
+    uint32_t samples;
+    uint32_t load_ops;       /* VkAttachmentLoadOp, 2 bits per attachment; the stencil's after the depth's */
+    VkRenderPass pass;       /* last: entries compare up to it */
+};
+struct s_vulkan_framebuffer_entry {
+    VkRenderPass pass;
+    uint32_t width, height;
+    uint32_t attachment_count;
+    uint32_t formats[VULKAN_RENDER_PASS_ATTACHMENTS], usage[VULKAN_RENDER_PASS_ATTACHMENTS],
+        flags[VULKAN_RENDER_PASS_ATTACHMENTS], image_width[VULKAN_RENDER_PASS_ATTACHMENTS],
+        image_height[VULKAN_RENDER_PASS_ATTACHMENTS], layers[VULKAN_RENDER_PASS_ATTACHMENTS];
+    VkFramebuffer framebuffer; /* last: entries compare up to it */
+};
+struct s_vulkan_render_passes {
+    s_vulkan_render_pass_entry *passes;
+    uint32_t pass_count, pass_capacity;
+    s_vulkan_framebuffer_entry *framebuffers;
+    uint32_t framebuffer_count, framebuffer_capacity;
+    uint32_t lock;           /* pipelines are made on worker threads (__atomic spin lock) */
+};
+
 struct s_vulkan_backend {
     struct s_vulkan_functions vk;
 
@@ -439,6 +477,14 @@ struct s_vulkan_backend {
     uint32_t pack_module_count;
 
     s_vulkan_buffer *null_vertex_buffer;  /* k_xenos_vertex_null_buffer_data, created on first use */
+
+    /* Vulkan 1.2 devices and ABI 7 packs. */
+    uint32_t api_version;       /* the version the device runs at: 1.3, or 1.2 with the promoted extensions it has */
+    uint32_t dynamic_rendering; /* vkCmdBeginRendering; 0: render passes into imageless framebuffers instead */
+    uint32_t memory_views;      /* the creator's pack is ABI 7: guest memory through set 2, no device addresses */
+    s_vulkan_buffer *null_storage_buffer; /* set 2's unbound entries (vulkan_cmd_bind_xenos_memory), on first use */
+    struct s_vulkan_memory_set memory_sets[VULKAN_MEMORY_SET_CACHE];
+    struct s_vulkan_render_passes render_passes;
 
     /* Presentation. */
     VkSurfaceKHR surface;

@@ -14,8 +14,11 @@ struct s_vulkan_gpu {
     s_vulkan_backend *vk;
     const s_shader_pack *xenos_pack;
     s_gpu_xenos_layout xenos;
+    VkDescriptorSetLayout xenos_memory; /* ABI 7: set 2 (xenos_spirv_abi.h), VK_NULL_HANDLE otherwise */
     uint32_t memory_views_reported;
 };
+
+static_assert(GPU_XENOS_MEMORY_VIEWS == VULKAN_XENOS_MEMORY_VIEWS, "the seam's xenos_features go to the backend as they are");
 
 s_vulkan_backend *vk(s_gpu_backend *gpu) { return ((s_vulkan_gpu *)gpu)->vk; }
 const s_vulkan_backend *vk(const s_gpu_backend *gpu) { return ((const s_vulkan_gpu *)gpu)->vk; }
@@ -560,7 +563,8 @@ s_gpu_pipeline *op_pack_compute_pipeline(s_gpu_backend *gpu, s_shader_pack *pack
 }
 
 // The universal Xenos layout (xenos_spirv_abi.h): set 0 the six blocks as dynamic uniform buffers, set 1 the 128
-// images and 192 samplers, every stage. The translated SPIR-V reads vertices and writes memexport by device address.
+// images and 192 samplers, every stage. The translated SPIR-V reads vertices and writes memexport by device address;
+// an ABI 7 pack through set 2's storage buffers instead (op_cmd_xenos_bind_memory).
 int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout *out)
 {
     s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
@@ -571,8 +575,21 @@ int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout 
         return 1;
     }
     s_vulkan_backend *v = self->vk;
-    if (!v->device_address) {
-        vulkan_log(v, "vulkan: the device has no bufferDeviceAddress: the Xenos shader pack cannot be used");
+    const bool views = shader_pack_xenos_abi_version(pack) == XE_ABI_VERSION_VIEWS;
+    if (views != (v->memory_views != 0)) {
+        vulkan_log(v, "vulkan: the backend was made for another Xenos shader pack ABI");
+        return 0;
+    }
+    if (!views && !v->device_address) {
+        vulkan_log(v, "vulkan: the device has no bufferDeviceAddress: the Xenos shader pack cannot be used (an ABI 7 "
+                      "pack can: shaderpack --xenos-abi 7)");
+        return 0;
+    }
+    const uint32_t storage = XE_D3D12_VERTEX_STREAMS + XE_D3D12_MEMEXPORT_BUFFERS;
+    if (views && (v->properties.limits.maxPerStageDescriptorStorageBuffers < storage ||
+                  v->properties.limits.maxDescriptorSetStorageBuffers < storage ||
+                  v->properties.limits.maxBoundDescriptorSets < 3)) {
+        vulkan_log(v, "vulkan: the device's descriptor limits are below the ABI 7 layout's (20 storage buffers, 3 sets)");
         return 0;
     }
     const bool abi6 = shader_pack_xenos_abi_version(pack) == XE_ABI_VERSION_BINDLESS;
@@ -596,7 +613,7 @@ int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout 
         if (!abi6 || (b != XE_BINDING_FLOAT_VS && b != XE_BINDING_FLOAT_PS))
             constants[constant_count++] = { b, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, all };
     }
-    VkDescriptorSetLayout set_layouts[2];
+    VkDescriptorSetLayout set_layouts[3];
     set_layouts[XE_SET_CONSTANTS] = vulkan_descriptor_set_layout_get(v, constants, constant_count);
     if (abi6) {
         if (!vulkan_bindless_create(v))
@@ -612,11 +629,21 @@ int op_xenos_layout(s_gpu_backend *gpu, s_shader_pack *pack, s_gpu_xenos_layout 
     }
     if (set_layouts[0] == VK_NULL_HANDLE || set_layouts[1] == VK_NULL_HANDLE)
         return 0;
+    if (views) {
+        const s_vulkan_layout_binding memory[2] = {
+            { XE_BINDING_STREAMS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, XE_D3D12_VERTEX_STREAMS, all },
+            { XE_BINDING_EXPORTS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, XE_D3D12_MEMEXPORT_BUFFERS, all },
+        };
+        set_layouts[XE_SET_MEMORY] = vulkan_descriptor_set_layout_get(v, memory, 2);
+        if (set_layouts[XE_SET_MEMORY] == VK_NULL_HANDLE)
+            return 0;
+    }
     const VkPipelineLayout layout = abi6 ? vulkan_pipeline_layout_with_push(v, set_layouts, 2,
                                                  { k_vulkan_xenos_push_stages, 0, sizeof(xe_push_v6) })
-                                         : vulkan_pipeline_layout_get(v, set_layouts, 2);
+                                         : vulkan_pipeline_layout_get(v, set_layouts, views ? 3u : 2u);
     if (layout == VK_NULL_HANDLE)
         return 0;
+    self->xenos_memory = views ? set_layouts[XE_SET_MEMORY] : VK_NULL_HANDLE;
     self->xenos.layout = handle_cast<gpu_pipeline_layout>(layout);
     self->xenos.constants = handle_cast<gpu_bind_layout>(set_layouts[XE_SET_CONSTANTS]);
     self->xenos.textures = handle_cast<gpu_bind_layout>(set_layouts[XE_SET_TEXTURES]);
@@ -922,13 +949,24 @@ void op_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer *buffer, ui
     const VkIndexType type = index_type <= k_gpu_index_uint32 ? (VkIndexType)index_type : VK_INDEX_TYPE_UINT16;
     vulkan_cmd_bind_index_buffer_native(vk(gpu), vulkan_gpu_native_buffer(buffer), offset, type);
 }
-// The translated SPIR-V reads and writes guest memory by device address (caps.buffer_device_address): views are never
-// bound on Vulkan, and a call is the frontend's mistake.
-void op_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *, s_gpu_buffer *const *, s_gpu_buffer *const *)
+// An ABI 7 pack reaches guest memory through set 2 (caps.buffer_device_address 0); the other packs read and write it by
+// device address, where views are never bound and a call is the frontend's mistake.
+void op_cmd_xenos_bind_memory(s_gpu_backend *gpu, const s_gpu_pipeline *pipeline, s_gpu_buffer *const *streams,
+                              s_gpu_buffer *const *exports)
 {
     s_vulkan_gpu *self = (s_vulkan_gpu *)gpu;
-    if (self->memory_views_reported++ == 0)
-        vulkan_log(self->vk, "vulkan: memory views bound for Xenos shaders that read by device address (ignored)");
+    if (self->xenos_memory == VK_NULL_HANDLE) {
+        if (self->memory_views_reported++ == 0)
+            vulkan_log(self->vk, "vulkan: memory views bound for Xenos shaders that read by device address (ignored)");
+        return;
+    }
+    s_vulkan_buffer *buffers[XE_D3D12_VERTEX_STREAMS + XE_D3D12_MEMEXPORT_BUFFERS];
+    for (uint32_t i = 0; i < XE_D3D12_VERTEX_STREAMS; i++)
+        buffers[i] = streams[i] != 0 ? vulkan_gpu_native_buffer(streams[i]) : 0;
+    for (uint32_t i = 0; i < XE_D3D12_MEMEXPORT_BUFFERS; i++)
+        buffers[XE_D3D12_VERTEX_STREAMS + i] = exports[i] != 0 ? vulkan_gpu_native_buffer(exports[i]) : 0;
+    vulkan_cmd_bind_xenos_memory(self->vk, vulkan_gpu_native_pipeline(pipeline), self->xenos_memory, buffers,
+                                 buffers + XE_D3D12_VERTEX_STREAMS);
 }
 void op_cmd_draw(s_gpu_backend *gpu, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                  uint32_t first_instance)

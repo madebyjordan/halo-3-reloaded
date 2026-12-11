@@ -4,7 +4,10 @@
 /*
  * The PC port's Vulkan 1.3 backend: device setup, resources, pipelines built from the shader pack
  * (port/shaders/shader_pack.h), a frame ring, an offscreen render target with readback, and optional window
- * presentation. Dynamic rendering throughout (no render passes or framebuffers).
+ * presentation. Dynamic rendering throughout (no render passes or framebuffers). Vulkan 1.2 devices run it with the
+ * extensions 1.3 promoted (VK_EXT_extended_dynamic_state required; synchronization2, extended dynamic state 2 and
+ * dynamic rendering optional): without VK_KHR_dynamic_rendering, every rendering is a render pass of one subpass into
+ * an imageless framebuffer (core 1.2), made and cached by the backend; the calls below do not change.
  *
  * vulkan_gpu.cpp implements the GPU seam (gpu_backend.h) over this library. Host Vulkan callers can also record
  * directly through the tracked command helpers in vulkan_internal.h.
@@ -85,8 +88,11 @@ struct s_vulkan_backend_create_info {
     void *log_context;
     uint32_t xenos_features;          /* nonzero: also turn on what translated Xenos shaders use (shader pack version 3,
                                          port/shaders/xenos_spirv_abi.h) when the device has it: bufferDeviceAddress,
-                                         tessellationShader, geometryShader (s_vulkan_device_info reports them) */
+                                         tessellationShader, geometryShader (s_vulkan_device_info reports them);
+                                         VULKAN_XENOS_MEMORY_VIEWS: the pack is ABI 7 (storage buffers, no device
+                                         addresses: vulkan_cmd_bind_xenos_memory) */
 };
+#define VULKAN_XENOS_MEMORY_VIEWS 2u
 
 struct s_vulkan_device_info {
     char name[256];
@@ -97,6 +103,7 @@ struct s_vulkan_device_info {
     uint32_t device_id;
     uint32_t queue_family;     /* the graphics + compute queue's family */
     uint32_t synchronization2; /* 1 when barriers and submits use VK_KHR_synchronization2 (core 1.3) */
+    uint32_t dynamic_rendering; /* 1 with vkCmdBeginRendering (core 1.3, VK_KHR_dynamic_rendering); 0: render passes */
     uint32_t presentation;     /* 1 when VK_KHR_swapchain is enabled */
     uint32_t validation;       /* 1 when the validation layer is active */
     uint32_t depth_format;     /* VkFormat of depth/stencil targets: D32_SFLOAT_S8_UINT, else D24_UNORM_S8_UINT */
@@ -468,6 +475,12 @@ uint32_t vulkan_backend_view_epoch(const s_vulkan_backend *backend);
 void vulkan_descriptor_write_buffer(s_vulkan_backend *backend, VkDescriptorSet set, uint32_t binding,
                                     uint32_t array_element, uint32_t descriptor_type, s_vulkan_buffer *buffer,
                                     uint32_t offset, uint32_t range);
+/* ABI 7 (xenos_spirv_abi.h set 2, `layout`): the vertex-stream (XE_D3D12_VERTEX_STREAMS) and memexport
+ * (XE_D3D12_MEMEXPORT_BUFFERS) storage buffers of the next draws or dispatch with `pipeline`, whole buffers; NULL entries
+ * a null buffer. Draws of a frame binding the same buffers share one set. */
+void vulkan_cmd_bind_xenos_memory(s_vulkan_backend *backend, const struct s_vulkan_pipeline *pipeline,
+                                  VkDescriptorSetLayout layout, s_vulkan_buffer *const *streams,
+                                  s_vulkan_buffer *const *exports);
 /* descriptor_type: SAMPLED_IMAGE (read in SHADER_READ_ONLY_OPTIMAL) or STORAGE_IMAGE (GENERAL). */
 void vulkan_descriptor_write_image(s_vulkan_backend *backend, VkDescriptorSet set, uint32_t binding,
                                    uint32_t array_element, uint32_t descriptor_type, VkImageView view);

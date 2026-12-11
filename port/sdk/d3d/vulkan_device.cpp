@@ -6627,7 +6627,10 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
             g_xenos = shader_pack_is_xenos(g_pack) != 0;
             const uint32_t abi = shader_pack_xenos_abi_version(g_pack);
             const bool abi6 = abi == XE_ABI_VERSION_BINDLESS;
-            create.xenos_features = g_xenos ? 1u : 0u;
+            // ABI 7 (Vulkan 1.2 devices without bufferDeviceAddress): vertex streams and memexport through views
+            const bool memory_views = abi == XE_ABI_VERSION_VIEWS;
+            create.xenos_features = !g_xenos ? 0u : memory_views ? GPU_XENOS_FEATURES | GPU_XENOS_MEMORY_VIEWS
+                                                                 : GPU_XENOS_FEATURES;
             const char *cache_file = gpu_backend_pipeline_cache_file(kind);
             char xenos_cache_file[64];
             if (kind == k_gpu_backend_vulkan && g_xenos) {
@@ -6660,7 +6663,9 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 s_gpu_xenos_layout layout;
                 if (!abi6 || (g_gpu->caps.clip_distance && gpu_xenos_layout(g_gpu, g_pack, &layout) &&
                               xe_v6_allocate_arenas(vk))) {
-                    g_vk = vk;
+                    // memory views: the generic gpu_backend.h path, as Direct3D 12 (the native fast path's memexport
+                    // ordering works on device address ranges)
+                    g_vk = memory_views ? 0 : vk;
                     g_xe_abi6 = abi6;
                     break;
                 }
@@ -16308,7 +16313,7 @@ void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     if (!g_vk)
         gpu_cmd_memory_barrier(g_gpu);
     if (!xe_bind(pipeline, draw.packet, &sys, &cs, 0, vf_ptr, g_vk ? 0 : stream_views, textures, *live, vf_gen, 0,
-                 linear_gamma_mask, nullptr, g_vk ? sys.memexport : 0))
+                 linear_gamma_mask, nullptr, sys.memexport))
         return;
     if (g_vk) {
         const uint32_t read_slots = export_slots & live->rows[k_xe_block_vertex_fetch].bits[0];

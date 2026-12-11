@@ -476,8 +476,37 @@ void cropped_depth_transition(s_vulkan_backend *backend, VkCommandBuffer command
         image->layout = layout;
         image->attachment_dirty = 0;
     }
-    backend->vk.vkCmdPipelineBarrier2(command_buffer, &dependency);
     backend->bind_counters.barriers++;
+    if (backend->synchronization2) {
+        backend->vk.vkCmdPipelineBarrier2(command_buffer, &dependency);
+        return;
+    }
+    // a Vulkan 1.2 device without VK_KHR_synchronization2: the 1.0 barrier (the bits used here share their values)
+    VkMemoryBarrier legacy_memory = {};
+    legacy_memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    VkImageMemoryBarrier legacy_image = {};
+    VkPipelineStageFlags src = 0, dst = (VkPipelineStageFlags)stages;
+    if (memory != 0) {
+        legacy_memory.srcAccessMask = (VkAccessFlags)memory->srcAccessMask;
+        legacy_memory.dstAccessMask = (VkAccessFlags)memory->dstAccessMask;
+        src |= (VkPipelineStageFlags)memory->srcStageMask;
+        dst |= (VkPipelineStageFlags)memory->dstStageMask;
+    }
+    if (dependency.imageMemoryBarrierCount != 0) {
+        legacy_image.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        legacy_image.srcAccessMask = (VkAccessFlags)barrier.srcAccessMask;
+        legacy_image.dstAccessMask = (VkAccessFlags)barrier.dstAccessMask;
+        legacy_image.oldLayout = barrier.oldLayout;
+        legacy_image.newLayout = barrier.newLayout;
+        legacy_image.srcQueueFamilyIndex = legacy_image.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        legacy_image.image = barrier.image;
+        legacy_image.subresourceRange = barrier.subresourceRange;
+        src |= (VkPipelineStageFlags)barrier.srcStageMask;
+    }
+    backend->vk.vkCmdPipelineBarrier(command_buffer, src != 0 ? src : (VkPipelineStageFlags)VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                     dst != 0 ? dst : (VkPipelineStageFlags)VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                                     memory != 0 ? 1u : 0u, &legacy_memory, 0, 0,
+                                     dependency.imageMemoryBarrierCount, &legacy_image);
 }
 
 } // namespace

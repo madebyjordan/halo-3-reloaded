@@ -10,7 +10,8 @@
  * (HALO3_RENDERER, halo3.ini [display] renderer: gpu_renderer_requested).
  *
  * Backends:
- *   vulkan_gpu.cpp    Vulkan 1.3 (Linux, Windows): the operations over vulkan_backend.h, translating the enums below
+ *   vulkan_gpu.cpp    Vulkan 1.3, or 1.2 with its extensions (Linux, Windows): the operations over vulkan_backend.h,
+ *                     translating the enums below
  *   d3d12_backend.cpp Direct3D 12 (Windows): the operations over ID3D12Device (d3d12_mini.h; d3d12.dll and dxgi.dll
  *                     loaded at run time), the pack's root signature as the Xenos layout
  *
@@ -26,7 +27,8 @@
  *   bind group 0  XE_BLOCK count dynamic uniform buffers (the six constant blocks, ring offsets per draw)
  *   bind group 1  128 sampled images + 192 samplers (the fetch constants' textures and sampler variants)
  *   and either device addresses in the blocks (caps.buffer_device_address: Vulkan) or the vertex-stream and memexport
- *   views of gpu_cmd_xenos_bind_memory (D3D12: t0-t15 / u0-u3 space2), whose offsets the blocks hold instead.
+ *   views of gpu_cmd_xenos_bind_memory (D3D12: t0-t15 / u0-u3 space2; Vulkan with an ABI 7 pack: set 2's storage
+ *   buffers), whose offsets the blocks hold instead.
  * gpu_xenos_layout makes that layout (Vulkan: the two set layouts and their pipeline layout; D3D12: the pack's root
  * signature, s_shader_pack_file_header_v4.root_signature_module).
  *
@@ -305,9 +307,11 @@ struct s_gpu_backend_create_info {
     uint32_t pipeline_cache_size;
     gpu_log_function log;             /* NULL: port_write_error (port/sdk/runtime) */
     void *log_context;
-    uint32_t xenos_features;          /* nonzero: also turn on what translated Xenos shaders use (shader pack version
+    uint32_t xenos_features;          /* GPU_XENOS_*: also turn on what translated Xenos shaders use (shader pack version
                                          3 / 4) when the device has it (caps report what it got) */
 };
+#define GPU_XENOS_FEATURES 1u         /* the translated shaders' features */
+#define GPU_XENOS_MEMORY_VIEWS 2u     /* the pack reaches memory through views (Vulkan ABI 7: no device addresses) */
 
 /* What a backend and its device can do. Filled at creation, constant afterwards. */
 #define GPU_FRAMES_MAX 4u
@@ -1116,7 +1120,7 @@ GPU_INLINE void gpu_cmd_bind_vertex_buffer(s_gpu_backend *gpu, uint32_t binding,
 GPU_INLINE void gpu_cmd_bind_index_buffer(s_gpu_backend *gpu, const s_gpu_buffer *buffer, uint32_t offset,
                                           uint32_t index_type)
 { gpu->ops->cmd_bind_index_buffer(gpu, buffer, offset, index_type); }
-/* Without caps.buffer_device_address (D3D12): the vertex-stream views t0-t15 space2 (streams[s]: the buffer behind
+/* Without caps.buffer_device_address (D3D12; Vulkan's set 2 for ABI 7): the vertex-stream views t0-t15 space2 (streams[s]: the buffer behind
  * xe_vertex_fetch.stream[s], whose address_lo is the byte offset of vertex 0 in it) and the memexport views u0-u3
  * space2 (exports[e]: the buffer of xe_system.memexport[e], z its byte offset) of the next draws or dispatch with this
  * pipeline; NULL entries are null views. Whole buffers, raw (byte-addressed). Never called with device addresses. */
