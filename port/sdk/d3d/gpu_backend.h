@@ -340,6 +340,7 @@ struct s_gpu_caps {
     uint32_t sampler_mirror_clamp_to_edge; /* D3DTADDRESS_MIRRORONCE */
     uint32_t pipeline_library;        /* graphics pipelines linked from library parts (gpu_pipeline_library_*) */
     uint32_t pipeline_library_fast_link; /* an unoptimized link is cheap: link fast, optimize on a worker */
+    uint32_t dynamic_draw_state;      /* pipelines take cull / depth / stencil state when bound: keyed without it */
     /* the universal Xenos layout's bind counts must fit (gpu_xenos_layout checks them too) */
     uint32_t max_stage_samplers, max_stage_sampled_images, max_stage_uniform_buffers, max_dynamic_uniform_buffers;
     uint32_t max_bind_groups;

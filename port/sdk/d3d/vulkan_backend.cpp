@@ -921,6 +921,24 @@ static VkResult create_device(s_vulkan_backend *backend)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (backend->checkpoints && (vk.vkCmdSetCheckpointNV == 0 || vk.vkGetQueueCheckpointDataNV == 0))
         backend->checkpoints = 0;
+    // Without pipeline libraries every pipeline is monolithic; keyed by its whole state, each new cull mode, depth
+    // test, depth bias or stencil value compiled another one on the draw thread (a hitch each). Extended dynamic state
+    // (required) sets all of that at bind time instead, like a linked pipeline; depth bias enable needs extended
+    // dynamic state 2, otherwise bias stays on in the pipeline and a zero bias turns it off.
+    backend->dynamic_depth_bias_enable =
+        (backend->api_version >= VK_API_VERSION_1_3 || enabled.extended_dynamic_state2.extendedDynamicState2) &&
+        vk.vkCmdSetDepthBiasEnable != 0;
+    {
+        int32_t dynamic_setting = 1;
+        environment_integer("HALO3_DYNAMIC_PIPELINES", &dynamic_setting);
+        backend->dynamic_monolithic = !backend->pipeline_library && dynamic_setting != 0 && vk.vkCmdSetCullMode != 0 &&
+                                      vk.vkCmdSetFrontFace != 0 && vk.vkCmdSetDepthTestEnable != 0 &&
+                                      vk.vkCmdSetDepthWriteEnable != 0 && vk.vkCmdSetDepthCompareOp != 0 &&
+                                      vk.vkCmdSetStencilTestEnable != 0 && vk.vkCmdSetStencilOp != 0;
+        if (backend->dynamic_monolithic)
+            vulkan_log(backend, "vulkan: monolithic pipelines with dynamic cull / depth / stencil state%s",
+                       backend->dynamic_depth_bias_enable ? "" : " (depth bias always on, zeroed when off)");
+    }
     vulkan_log(backend, "vulkan: Vulkan %u.%u device: %s, %s barriers, Xenos memory by %s",
                VK_API_VERSION_MAJOR(backend->api_version), VK_API_VERSION_MINOR(backend->api_version),
                backend->dynamic_rendering ? "dynamic rendering" : "render passes (imageless framebuffers)",
@@ -2083,6 +2101,7 @@ extern "C" void vulkan_backend_get_device_info(const s_vulkan_backend *backend, 
     out->full_draw_index = backend->full_draw_index;
     out->pipeline_library = backend->pipeline_library;
     out->pipeline_library_fast_link = backend->pipeline_library_fast_link;
+    out->dynamic_draw_state = backend->pipeline_library || backend->dynamic_monolithic;
 }
 
 extern "C" VkResult vulkan_backend_wait_idle(s_vulkan_backend *backend)
@@ -3814,6 +3833,8 @@ static VkStencilOpState stencil_state(const s_vulkan_stencil_face &face)
 // The fixed-function part of a graphics pipeline, from shader stages (the vertex stage first; a tessellation control
 // stage makes it a patch list of patch_control_points). vulkan_graphics_pipeline_create (pack modules) and
 // vulkan_graphics_pipeline_create_stages (translated Xenos shaders) differ only in their stages.
+static s_vulkan_dynamic_state pipeline_dynamic_state(const s_vulkan_graphics_state &state);
+
 static s_vulkan_pipeline *create_graphics_pipeline(s_vulkan_backend *backend, const VkPipelineShaderStageCreateInfo *stages,
                                                    uint32_t stage_count, VkPipelineLayout layout,
                                                    const s_xenos_vertex_input *vertex_input,
@@ -3862,6 +3883,8 @@ static s_vulkan_pipeline *create_graphics_pipeline(s_vulkan_backend *backend, co
     raster.cullMode = state->cull_mode;
     raster.frontFace = (VkFrontFace)state->front_face;
     raster.depthBiasEnable = state->depth_bias_enable ? VK_TRUE : VK_FALSE;
+    if (backend->dynamic_monolithic && !backend->dynamic_depth_bias_enable)
+        raster.depthBiasEnable = VK_TRUE; // the bias is dynamic: zero when the draw has none (set_dynamic_state)
     raster.depthBiasConstantFactor = state->depth_bias_constant;
     raster.depthBiasSlopeFactor = state->depth_bias_slope;
     raster.lineWidth = 1.0f;
@@ -3896,14 +3919,22 @@ static s_vulkan_pipeline *create_graphics_pipeline(s_vulkan_backend *backend, co
     blend.attachmentCount = state->color_attachment_count;
     blend.pAttachments = attachments;
     memcpy(blend.blendConstants, state->blend_constants, sizeof(blend.blendConstants));
+    // viewport, scissor and the streams' stride (D3D sets it per stream at bind time; core 1.3); with
+    // dynamic_monolithic also what a linked pipeline takes dynamically (k_pre_rasterization_dynamic,
+    // k_fragment_shader_dynamic), depth bias enable only with extended dynamic state 2
     static const VkDynamicState dynamic_states[] = {
-        VK_DYNAMIC_STATE_VIEWPORT,
-        VK_DYNAMIC_STATE_SCISSOR,
-        VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,  // D3D sets the stride per stream at bind time (core 1.3)
+        VK_DYNAMIC_STATE_VIEWPORT,           VK_DYNAMIC_STATE_SCISSOR,           VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
+        VK_DYNAMIC_STATE_CULL_MODE,          VK_DYNAMIC_STATE_FRONT_FACE,        VK_DYNAMIC_STATE_DEPTH_BIAS,
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,  VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+        VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP,       VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
     };
+    const uint32_t k_static_dynamic_count = 3u, k_all_dynamic_count = sizeof(dynamic_states) / sizeof(dynamic_states[0]);
     VkPipelineDynamicStateCreateInfo dynamic = {};
     dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dynamic.dynamicStateCount = sizeof(dynamic_states) / sizeof(dynamic_states[0]);
+    dynamic.dynamicStateCount = !backend->dynamic_monolithic ? k_static_dynamic_count
+                                : backend->dynamic_depth_bias_enable ? k_all_dynamic_count
+                                                                     : k_all_dynamic_count - 1u;
     dynamic.pDynamicStates = dynamic_states;
     VkFormat color_formats[VULKAN_MAX_COLOR_ATTACHMENTS];
     for (uint32_t i = 0; i < state->color_attachment_count; i++)
@@ -3958,6 +3989,11 @@ static s_vulkan_pipeline *create_graphics_pipeline(s_vulkan_backend *backend, co
     if (pipeline != 0) {
         pipeline->dynamic_viewport_scissor = true;
         pipeline->dynamic_vertex_stride = true;
+        if (backend->dynamic_monolithic) {
+            // bound with the draw's state (vulkan_cmd_bind_pipeline_state), else the state it was made with
+            pipeline->dynamic = 1;
+            pipeline->dynamic_state = pipeline_dynamic_state(*state);
+        }
     }
     for (uint32_t b = 0; pipeline != 0 && vertex_input != 0 && b < vertex_input->binding_count; b++)
         if (vertex_input->bindings[b].binding != vertex_input->null_binding)
@@ -4396,7 +4432,14 @@ static void set_dynamic_state(s_vulkan_backend *backend, VkCommandBuffer command
         last.front_face = s.front_face;
     }
     if (set_bias_enable) {
-        vk.vkCmdSetDepthBiasEnable(command_buffer, bias);
+        if (backend->dynamic_depth_bias_enable) {
+            vk.vkCmdSetDepthBiasEnable(command_buffer, bias);
+        } else if (!bias) {
+            // dynamic_monolithic without extended dynamic state 2: bias is always on in the pipeline; none is zero
+            // (the values are unknown again for the next draw with bias)
+            vk.vkCmdSetDepthBias(command_buffer, 0.0f, 0.0f, 0.0f);
+            valid &= ~k_dynamic_depth_bias;
+        }
         last.depth_bias_enable = bias;
     }
     if (set_bias) {

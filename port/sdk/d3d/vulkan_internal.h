@@ -420,6 +420,11 @@ struct s_vulkan_backend {
     uint32_t full_draw_index;  /* fullDrawIndexUint32 is on (32-bit index values above 2^24 - 1) */
     uint32_t pipeline_library; /* VK_EXT_graphics_pipeline_library is on (vulkan_pipeline_library_*) */
     uint32_t pipeline_library_fast_link; /* graphicsPipelineLibraryFastLinking */
+    uint32_t dynamic_monolithic; /* without libraries: monolithic graphics pipelines take the cull / depth / stencil
+                                    state dynamically too (s_vulkan_pipeline::dynamic), so a change of it is no new
+                                    pipeline; $HALO3_DYNAMIC_PIPELINES=0: off */
+    uint32_t dynamic_depth_bias_enable; /* vkCmdSetDepthBiasEnable is usable (extended dynamic state 2); without it a
+                                           dynamic monolithic pipeline keeps depth bias on and sets 0 to disable it */
     struct s_vulkan_descriptor_pools texture_set_pools; /* vulkan_texture_set_allocate */
     struct s_vulkan_descriptor_pools free_texture_pools; /* reset and reused instead of vkDestroyDescriptorPool */
     uint32_t rebar_upload;                        /* nonzero when a >=1 GiB DEVICE_LOCAL|HOST_VISIBLE|COHERENT heap exists */

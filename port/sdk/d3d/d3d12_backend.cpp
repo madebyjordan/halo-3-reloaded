@@ -5610,6 +5610,7 @@ extern "C" gpu_result d3d12_gpu_backend_create(const s_gpu_backend_create_info *
     caps.sampler_mirror_clamp_to_edge = 1;  // D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE
     caps.pipeline_library = 0;
     caps.pipeline_library_fast_link = 0;
+    caps.dynamic_draw_state = 0;
     caps.max_stage_samplers = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE; // resource binding tier 2
     caps.max_stage_sampled_images = D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2;
     caps.max_stage_uniform_buffers = 14;

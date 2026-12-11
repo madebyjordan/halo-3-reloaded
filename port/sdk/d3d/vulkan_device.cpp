@@ -14974,6 +14974,7 @@ struct s_prewarm {
 };
 s_prewarm g_prewarm;
 bool g_xe_libraries_on;    // the backend has pipeline libraries and the device uses them
+bool g_xe_dynamic_state;   // pipelines take cull / depth / stencil state when bound (libraries, or dynamic monolithic)
 bool g_xe_fast_link;       // graphicsPipelineLibraryFastLinking: link fast, optimize on a worker
 bool g_xe_optimize = true; // HALO3_PIPELINE_OPTIMIZE
 bool g_xe_async;          // HALO3_PIPELINE_ASYNC=1: a draw whose shader parts are not compiled yet is skipped
@@ -15168,6 +15169,7 @@ void prewarm_worker(void *)
 void prewarm_start()
 {
     g_xe_libraries_on = g_gpu->caps.pipeline_library != 0;
+    g_xe_dynamic_state = g_xe_libraries_on || g_gpu->caps.dynamic_draw_state != 0;
     g_xe_fast_link = g_gpu->caps.pipeline_library_fast_link != 0;
     const char *optimize = getenv("HALO3_PIPELINE_OPTIMIZE");
     g_xe_optimize = optimize == 0 || strcmp(optimize, "0") != 0;
@@ -15249,6 +15251,7 @@ void prewarm_stop()
     map_free(&g_xe_library_index);
     memset(&p, 0, sizeof(p));
     g_xe_libraries_on = false;
+    g_xe_dynamic_state = false;
 }
 
 // pipeline_cache_save's write for a worker (true), or (wait, or no pool: false) any write in progress finished so the
@@ -15658,7 +15661,7 @@ bool xe_key_cache_add(const s_xe_key_file_header &file, uint32_t size, bool seed
         }
         if ((!g_xe_libraries_on && !monolithic) || !xe_key_resolve_formats(key.state))
             continue;
-        if (g_xe_libraries_on && monolithic)
+        if (g_xe_dynamic_state && monolithic)
             gpu_graphics_state_static_key(g_gpu, &key.state, &key.state);
         s_shader_pack_xenos vs, ps;
         if (!xe_replay_shaders(key, &vs, &ps))
@@ -15945,7 +15948,7 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
     // (s_gpu_graphics_state's run from cull_mode up to sample_count) and is bound with the draw's own
     // (gpu_cmd_bind_pipeline_state): one link serves them all. Keyed with them, each new cull mode, depth bias or
     // stencil reference linked another pipeline, and consecutive draws that differed only there bound a new one.
-    if (g_xe_libraries_on)
+    if (g_xe_dynamic_state)
         gpu_graphics_state_static_key(g_gpu, &state, &key.state);
     else
         key.state = state;
@@ -16388,7 +16391,7 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
     const s_xe_static_state key = xe_static_state(draw->state, ps, slots);
     if (same_identity && cache.static_state == key) {
         if (!same_draw || cache.scale != scale) {
-            if (g_vk && g_xe_libraries_on) {
+            if (g_vk && g_xe_dynamic_state) {
                 build_raster_depth_state(draw->state, scale, cache.state);
                 gpu_fp_translate_dynamic_state(&cache.state, &cache.dynamic_state);
             } else {

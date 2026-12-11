@@ -1289,6 +1289,7 @@ extern "C" gpu_result vulkan_gpu_backend_create(const s_gpu_backend_create_info 
     caps.sampler_mirror_clamp_to_edge = self->vk->sampler_mirror_clamp_to_edge;
     caps.pipeline_library = device.pipeline_library;
     caps.pipeline_library_fast_link = device.pipeline_library_fast_link;
+    caps.dynamic_draw_state = device.dynamic_draw_state;
     caps.max_stage_samplers = limits.maxPerStageDescriptorSamplers < limits.maxDescriptorSetSamplers
                                   ? limits.maxPerStageDescriptorSamplers : limits.maxDescriptorSetSamplers;
     caps.max_stage_sampled_images = limits.maxPerStageDescriptorSampledImages < limits.maxDescriptorSetSampledImages
