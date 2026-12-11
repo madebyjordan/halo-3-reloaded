@@ -279,6 +279,15 @@ typedef struct {
     void *params;
 } sch_credentials; // SCH_CREDENTIALS (v5, OS protocol defaults)
 typedef struct {
+    unsigned long version, cred_count;
+    void *creds, *root_store;
+    unsigned long mapper_count;
+    void *mappers;
+    unsigned long alg_count;
+    void *algs;
+    unsigned long protocols, min_strength, max_strength, lifespan, flags, format;
+} sch_credentials_v4; // SCHANNEL_CRED (v4): Windows before 10 1809 rejects v5
+typedef struct {
     unsigned long encoding;
     unsigned char *encoded;
     unsigned long size;
@@ -321,7 +330,9 @@ typedef struct { unsigned long size, error; long chain, element; void *extra; } 
     F(crypt, int, CertGetCertificateChain, (void *, const cert_context *, void *, void *, const cert_chain_para *, unsigned long, void *, const cert_chain **)) \
     F(crypt, int, CertVerifyCertificateChainPolicy, (const char *, const cert_chain *, const cert_policy *, cert_policy_status *)) \
     F(crypt, void, CertFreeCertificateChain, (const cert_chain *)) \
-    F(crypt, int, CertFreeCertificateContext, (const cert_context *))
+    F(crypt, int, CertFreeCertificateContext, (const cert_context *)) \
+    F(crypt, void *, CertOpenSystemStoreA, (__UINTPTR_TYPE__, const char *)) \
+    F(crypt, const cert_context *, CertEnumCertificatesInStore, (void *, const cert_context *))
 
 static struct {
 #define TLS_MEMBER(lib, type, name, params) type (__stdcall *name) params;
@@ -360,6 +371,7 @@ enum {
 };
 
 struct live_host_tls {
+    void *ssl; // OpenSSL connection; the Schannel fields below are unused when set
     live_host_socket sock;
     unsigned int timeout_ms;
     sec_handle cred, ctx;
@@ -372,6 +384,209 @@ struct live_host_tls {
     unsigned char outgoing[18 * 1024], plain[16 * 1024];
     unsigned int plain_offset, plain_size;
 };
+
+// OpenSSL 3 public ABI, loaded at runtime as in live_linux.c. Used instead of Schannel when its DLLs are
+// next to the game: Schannel before Windows 10 has no AES-GCM/ChaCha20 suites (Vista/7/8.x offer only CBC
+// suites for TLS 1.2, and no TLS 1.3), which servers with modern defaults refuse.
+#define OPENSSL_FUNCTIONS(F) \
+    F(ssl, const void *, TLS_client_method, (void)) \
+    F(ssl, void *, SSL_CTX_new, (const void *)) \
+    F(ssl, void, SSL_CTX_free, (void *)) \
+    F(ssl, void, SSL_CTX_set_verify, (void *, int, void *)) \
+    F(ssl, int, SSL_CTX_load_verify_locations, (void *, const char *, const char *)) \
+    F(ssl, void *, SSL_CTX_get_cert_store, (const void *)) \
+    F(ssl, void *, SSL_new, (void *)) \
+    F(ssl, void, SSL_free, (void *)) \
+    F(ssl, long, SSL_ctrl, (void *, int, long, void *)) \
+    F(ssl, void *, SSL_get0_param, (void *)) \
+    F(ssl, void, SSL_set_bio, (void *, void *, void *)) \
+    F(ssl, int, SSL_connect, (void *)) \
+    F(ssl, void *, SSL_get0_verified_chain, (const void *)) \
+    F(ssl, long, SSL_get_verify_result, (const void *)) \
+    F(ssl, int, SSL_get_error, (const void *, int)) \
+    F(ssl, int, SSL_write, (void *, const void *, int)) \
+    F(ssl, int, SSL_has_pending, (const void *)) \
+    F(ssl, int, SSL_read, (void *, void *, int)) \
+    F(crypto, void, ERR_clear_error, (void)) \
+    F(crypto, int, X509_VERIFY_PARAM_set1_host, (void *, const char *, __SIZE_TYPE__)) \
+    F(crypto, int, X509_VERIFY_PARAM_set1_ip_asc, (void *, const char *)) \
+    F(crypto, void *, d2i_X509, (void **, const unsigned char **, long)) \
+    F(crypto, int, X509_STORE_add_cert, (void *, void *)) \
+    F(crypto, void, X509_free, (void *)) \
+    F(crypto, void *, BIO_new, (const void *)) \
+    F(crypto, int, BIO_get_new_index, (void)) \
+    F(crypto, void *, BIO_meth_new, (int, const char *)) \
+    F(crypto, void, BIO_meth_free, (void *)) \
+    F(crypto, int, BIO_meth_set_read, (void *, int (*)(void *, char *, int))) \
+    F(crypto, int, BIO_meth_set_write, (void *, int (*)(void *, const char *, int))) \
+    F(crypto, int, BIO_meth_set_ctrl, (void *, long (*)(void *, int, long, void *))) \
+    F(crypto, void, BIO_set_data, (void *, void *)) \
+    F(crypto, void *, BIO_get_data, (void *)) \
+    F(crypto, void, BIO_set_init, (void *, int)) \
+    F(crypto, void, BIO_set_flags, (void *, int)) \
+    F(crypto, void, BIO_clear_flags, (void *, int))
+
+static struct {
+#define OSSL_MEMBER(lib, type, name, params) type (*name) params;
+    OPENSSL_FUNCTIONS(OSSL_MEMBER)
+#undef OSSL_MEMBER
+    void *socket_bio;
+} g_ssl;
+
+enum { BIO_READ = 1, BIO_WRITE = 2, BIO_RETRY = 8, BIO_RETRY_FLAGS = 15, BIO_FLUSH = 11 };
+enum { SSL_WANT_READ = 2, SSL_WANT_WRITE = 3, SSL_ZERO_RETURN = 6 };
+
+static int ossl_bio_result(void *bio, int result, int direction)
+{
+    g_ssl.BIO_clear_flags(bio, BIO_RETRY_FLAGS);
+    if (result == LIVE_HOST_WOULD_BLOCK)
+        g_ssl.BIO_set_flags(bio, BIO_RETRY | direction);
+    return result < 0 ? -1 : result;
+}
+
+static int ossl_bio_read(void *bio, char *buffer, int size)
+{
+    live_host_tls *tls = g_ssl.BIO_get_data(bio);
+    return ossl_bio_result(bio, live_host_tcp_recv(tls->sock, buffer, size), BIO_READ);
+}
+
+static int ossl_bio_write(void *bio, const char *buffer, int size)
+{
+    live_host_tls *tls = g_ssl.BIO_get_data(bio);
+    return ossl_bio_result(bio, live_host_tcp_send(tls->sock, buffer, size), BIO_WRITE);
+}
+
+static long ossl_bio_ctrl(void *bio, int cmd, long arg, void *ptr)
+{
+    (void)bio;
+    (void)arg;
+    (void)ptr;
+    return cmd == BIO_FLUSH;
+}
+
+static int ossl_load_pair(const char *ssl_name, const char *crypto_name)
+{
+    void *crypto = host_LoadLibraryA(crypto_name);
+    void *ssl = crypto ? host_LoadLibraryA(ssl_name) : 0;
+    if (!ssl)
+        return 0;
+#define OSSL_LOAD(lib, type, name, params) if (!(*(void **)&g_ssl.name = host_GetProcAddress(lib, #name))) return 0;
+    OPENSSL_FUNCTIONS(OSSL_LOAD)
+#undef OSSL_LOAD
+    int index = g_ssl.BIO_get_new_index();
+    void *bio = index >= 0 ? g_ssl.BIO_meth_new(index | 0x0400 /* BIO_TYPE_SOURCE_SINK */, "Live TCP") : 0;
+    if (bio && g_ssl.BIO_meth_set_read(bio, ossl_bio_read) && g_ssl.BIO_meth_set_write(bio, ossl_bio_write) &&
+        g_ssl.BIO_meth_set_ctrl(bio, ossl_bio_ctrl)) {
+        g_ssl.socket_bio = bio;
+        return 1;
+    }
+    if (bio)
+        g_ssl.BIO_meth_free(bio);
+    return 0;
+}
+
+static int openssl_load(void)
+{
+    static void *lock;
+    static int loaded;
+    host_AcquireSRWLockExclusive(&lock);
+    if (!loaded) {
+        // Official/vcpkg builds name them -x64; Python's copies have no suffix.
+        loaded = ossl_load_pair("libssl-3-x64.dll", "libcrypto-3-x64.dll") ||
+            ossl_load_pair("libssl-3.dll", "libcrypto-3.dll") ? 1 : -1;
+    }
+    host_ReleaseSRWLockExclusive(&lock);
+    return loaded > 0;
+}
+
+// OpenSSL on Windows has no default CA paths: trust the Windows root store.
+static int ossl_add_system_roots(void *ctx)
+{
+    void *store = g_ssl.SSL_CTX_get_cert_store(ctx);
+    void *roots = store ? g_tls.CertOpenSystemStoreA(0, "ROOT") : 0;
+    if (!roots)
+        return 0;
+    int count = 0;
+    for (const cert_context *c = 0; (c = g_tls.CertEnumCertificatesInStore(roots, c)) != 0;) {
+        const unsigned char *p = c->encoded;
+        void *x509 = g_ssl.d2i_X509(0, &p, (long)c->size);
+        if (x509) {
+            count += g_ssl.X509_STORE_add_cert(store, x509) == 1;
+            g_ssl.X509_free(x509);
+        }
+    }
+    g_tls.CertCloseStore(roots, 0);
+    return count > 0;
+}
+
+static int ossl_io(live_host_tls *tls, int operation, void *buffer, int size)
+{
+    unsigned long long deadline = lan_host_microseconds() + tls->timeout_ms * 1000ull;
+    for (;;) {
+        // SSL_get_error requires the calling thread's error queue to have been empty before the operation.
+        g_ssl.ERR_clear_error();
+        int n = operation == 0 ? g_ssl.SSL_connect(tls->ssl) :
+            operation == 1 ? g_ssl.SSL_read(tls->ssl, buffer, size) : g_ssl.SSL_write(tls->ssl, buffer, size);
+        if (n > 0)
+            return n;
+        int err = g_ssl.SSL_get_error(tls->ssl, n);
+        if (err == SSL_ZERO_RETURN)
+            return 0; // authenticated close_notify
+        if (err != SSL_WANT_READ && err != SSL_WANT_WRITE)
+            return LIVE_HOST_FAILED;
+        unsigned long long now = lan_host_microseconds();
+        if (now >= deadline)
+            return LIVE_HOST_WOULD_BLOCK;
+        unsigned int left = (unsigned int)((deadline - now + 999) / 1000);
+        int ready = err == SSL_WANT_READ ? live_host_tcp_wait_readable(tls->sock, left) :
+            live_host_tcp_wait_connect(tls->sock, left) == LIVE_HOST_OK; // waits for writable
+        if (ready == 0)
+            return LIVE_HOST_WOULD_BLOCK;
+        if (ready < 0)
+            return LIVE_HOST_FAILED;
+    }
+}
+
+static int is_ipv4_literal(const char *s)
+{
+    int dots = 0;
+    for (; *s; s++) {
+        if (*s == '.')
+            dots++;
+        else if (*s < '0' || *s > '9')
+            return 0;
+    }
+    return dots == 3;
+}
+
+static const char *openssl_connect(live_host_tls *tls, const char *host, const char *ca_file)
+{
+    void *ctx = g_ssl.SSL_CTX_new(g_ssl.TLS_client_method());
+    if (!ctx)
+        return "live: HTTPS could not initialize OpenSSL";
+    g_ssl.SSL_CTX_set_verify(ctx, 1 /* SSL_VERIFY_PEER */, 0);
+    int trusted = ca_file ? g_ssl.SSL_CTX_load_verify_locations(ctx, ca_file, 0) : ossl_add_system_roots(ctx);
+    tls->ssl = trusted ? g_ssl.SSL_new(ctx) : 0;
+    g_ssl.SSL_CTX_free(ctx); // SSL_new retains a reference
+    if (!tls->ssl)
+        return "live: HTTPS could not initialize the trusted CA store";
+    // SSL_set_tlsext_host_name is SSL_ctrl(..., SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, ...).
+    // IP literals use the certificate's iPAddress SAN and are never sent as an SNI hostname.
+    void *param = g_ssl.SSL_get0_param(tls->ssl);
+    int identity = is_ipv4_literal(host) ? g_ssl.X509_VERIFY_PARAM_set1_ip_asc(param, host) :
+        (g_ssl.SSL_ctrl(tls->ssl, 55, 0, (void *)host) > 0 && g_ssl.X509_VERIFY_PARAM_set1_host(param, host, 0));
+    void *bio = identity ? g_ssl.BIO_new(g_ssl.socket_bio) : 0;
+    if (!bio)
+        return "live: HTTPS TLS handshake failed";
+    g_ssl.BIO_set_data(bio, tls);
+    g_ssl.BIO_set_init(bio, 1);
+    g_ssl.SSL_set_bio(tls->ssl, bio, bio);
+    if (ossl_io(tls, 0, 0, 0) == 1 && g_ssl.SSL_get_verify_result(tls->ssl) == 0 &&
+        g_ssl.SSL_get0_verified_chain(tls->ssl))
+        return 0;
+    return g_ssl.SSL_get_verify_result(tls->ssl) != 0 ? "live: HTTPS (OpenSSL) certificate or hostname verification failed"
+                                                     : "live: HTTPS (OpenSSL) TLS handshake failed";
+}
 
 static void *private_chain_engine(const char *path)
 {
@@ -562,7 +777,13 @@ const char *live_host_tls_connect(live_host_socket sock, const char *host, const
     if (!length || length >= sizeof(tls->host))
         goto failed;
     __builtin_memcpy(tls->host, host, length + 1);
-    if (ca_file && !(tls->chain_engine = private_chain_engine(ca_file))) {
+    if (openssl_load()) {
+        if ((error = openssl_connect(tls, host, ca_file)) != 0)
+            goto failed;
+        *out = tls;
+        return 0;
+    }
+    if (ca_file &&!(tls->chain_engine = private_chain_engine(ca_file))) {
         error = "live: HTTPS could not load the trusted CA file";
         goto failed;
     }
@@ -571,8 +792,21 @@ const char *live_host_tls_connect(live_host_socket sock, const char *host, const
     cred.flags = SCH_STRONG_CRYPTO | SCH_NO_DEFAULT_CREDS | SCH_MANUAL_VALIDATION;
     error = "live: HTTPS could not initialize Schannel credentials";
     if (g_tls.AcquireCredentialsHandleA(0, "Microsoft Unified Security Protocol Provider", 2 /* outbound */,
-            0, &cred, 0, 0, &tls->cred, 0) != 0)
-        goto failed;
+            0, &cred, 0, 0, &tls->cred, 0) != 0) {
+        // Older Schannel: SCHANNEL_CRED. Ask for TLS 1.0-1.2 explicitly, since Vista/7 leave 1.1/1.2
+        // off by default; then the OS defaults, for a Schannel that rejects the protocol bits.
+        sch_credentials_v4 old = { 0 };
+        old.version = 4;
+        old.flags = SCH_NO_DEFAULT_CREDS | SCH_MANUAL_VALIDATION;
+        old.protocols = 0x80 | 0x200 | 0x800; // SP_PROT_TLS1_CLIENT | TLS1_1_CLIENT | TLS1_2_CLIENT
+        if (g_tls.AcquireCredentialsHandleA(0, "Microsoft Unified Security Protocol Provider", 2,
+                0, &old, 0, 0, &tls->cred, 0) != 0) {
+            old.protocols = 0;
+            if (g_tls.AcquireCredentialsHandleA(0, "Microsoft Unified Security Protocol Provider", 2,
+                    0, &old, 0, 0, &tls->cred, 0) != 0)
+                goto failed;
+        }
+    }
     tls->have_cred = 1;
     error = "live: HTTPS TLS handshake or certificate/hostname verification failed";
     if (!tls_handshake(tls, tls_deadline(tls)))
@@ -586,6 +820,8 @@ failed:
 
 int live_host_tls_send(live_host_tls *tls, const void *data, int size)
 {
+    if (tls->ssl)
+        return ossl_io(tls, 2, (void *)data, size);
     unsigned long n = (unsigned long)size;
     if (n > tls->sizes.maximum)
         n = tls->sizes.maximum;
@@ -602,6 +838,8 @@ int live_host_tls_send(live_host_tls *tls, const void *data, int size)
 
 int live_host_tls_recv(live_host_tls *tls, void *buffer, int size)
 {
+    if (tls->ssl)
+        return ossl_io(tls, 1, buffer, size);
     unsigned long long deadline = tls_deadline(tls);
     while (!tls->plain_size) {
         if (!tls->used && !tls_fill(tls, deadline))
@@ -641,10 +879,15 @@ int live_host_tls_recv(live_host_tls *tls, void *buffer, int size)
     return (int)n;
 }
 
-int live_host_tls_pending(live_host_tls *tls) { return tls->plain_size || tls->used; }
+int live_host_tls_pending(live_host_tls *tls)
+{
+    return tls->ssl ? g_ssl.SSL_has_pending(tls->ssl) : tls->plain_size || tls->used;
+}
 
 void live_host_tls_close(live_host_tls *tls)
 {
+    if (tls->ssl)
+        g_ssl.SSL_free(tls->ssl);
     if (tls->have_ctx)
         g_tls.DeleteSecurityContext(&tls->ctx);
     if (tls->have_cred)
