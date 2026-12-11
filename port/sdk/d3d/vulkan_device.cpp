@@ -461,7 +461,9 @@ struct s_ring {
     s_vertex_upload_cache *vertices;
 };
 
-const uint32_t k_ring_size = 64u << 20;
+// The frame ring's size: 64 MiB, or the backend's s_gpu_caps::upload_ring_bytes (a non-ReBAR card's BAR heap).
+uint32_t g_ring_size = 64u << 20;
+uint32_t g_ring_peak; // the highest cursor of a frame since the last frame stats line (HALO3_FRAME_STATS)
 const uint32_t k_unknown_cbuffer_size = 16384;
 
 s_gpu_backend *g_gpu;
@@ -2157,11 +2159,13 @@ void frame_stats_present_begin(long long now)
              (double)(g_converted_bytes[3] - s.converted_base[3]) / 1024.0 / s.count);
     port_write_error(text);
     snprintf(text, sizeof(text),
-             "frame stats: GPU %.2f ms/frame (timestamps); %u memory allocations (%.1f/frame), %u buffers reused\n",
+             "frame stats: GPU %.2f ms/frame (timestamps); %u memory allocations (%.1f/frame), %u buffers reused; "
+             "upload ring peak %.1f of %u MiB\n",
              s.gpu_frames != 0 ? s.gpu_ms / (double)s.gpu_frames : 0.0,
              stats.memory_allocations - s.allocation_base,
              (double)(stats.memory_allocations - s.allocation_base) / (double)s.count,
-             stats.buffers_reused - s.reuse_base);
+             stats.buffers_reused - s.reuse_base, (double)g_ring_peak / 1048576.0, g_ring_size >> 20);
+    g_ring_peak = 0;
     port_write_error(text);
     s_pipeline_stats &p = g_pipeline_stats;
     snprintf(text, sizeof(text),
@@ -2504,11 +2508,13 @@ void *ring_alloc(uint32_t size, uint32_t alignment, uint32_t *out_offset)
     s_ring &ring = g_rings[gpu_frame_index(g_gpu)];
     const uint32_t top = ring.cursor + alignment - 1u;
     const uint32_t offset = (alignment & (alignment - 1u)) == 0 ? top & -alignment : top / alignment * alignment;
-    if (ring.buffer == 0 || (uint64_t)offset + size > k_ring_size) {
+    if (ring.buffer == 0 || (uint64_t)offset + size > g_ring_size) {
         report(0x72696e67u, "the frame's upload ring is full (draw skipped)");
         return 0;
     }
     ring.cursor = offset + size;
+    if (ring.cursor > g_ring_peak)
+        g_ring_peak = ring.cursor;
     *out_offset = offset;
     return ring.mapped + offset;
 }
@@ -2518,7 +2524,7 @@ void *ring_alloc_after(uint32_t size, uint32_t alignment, uint32_t minimum, uint
 {
     s_ring &ring = g_rings[gpu_frame_index(g_gpu)];
     if (ring.cursor < minimum) {
-        if (minimum > k_ring_size) {
+        if (minimum > g_ring_size) {
             report(0x72696e67u, "the frame's upload ring is full (draw skipped)");
             return 0;
         }
@@ -2564,10 +2570,10 @@ inline void copy_upload_bytes(uint8_t *dst, const uint8_t *src, uint32_t bytes)
 // with its own ring and descriptor sets, as after any mid-frame sync (finish_frame) but without waiting. Called at a
 // draw's start, before it allocates or records anything, so each draw stays in one command buffer; not while an
 // occlusion query is open (its count must come from one frame).
-const uint32_t k_ring_headroom = 16u << 20;
 void ring_ensure_headroom()
 {
-    if (!g_frame_open || g_rings[gpu_frame_index(g_gpu)].cursor <= k_ring_size - k_ring_headroom ||
+    const uint32_t headroom = g_ring_size / 4u; // 16 MiB of the default ring
+    if (!g_frame_open || g_rings[gpu_frame_index(g_gpu)].cursor <= g_ring_size - headroom ||
         gpu_occlusion_active(g_gpu))
         return;
     end_pass();
@@ -6718,15 +6724,17 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     const uint32_t alignment = g_gpu->caps.uniform_offset_alignment;
     if (alignment > g_uniform_alignment && alignment <= 4096u)
         g_uniform_alignment = alignment;
+    if (g_gpu->caps.upload_ring_bytes >= (4u << 20))
+        g_ring_size = g_gpu->caps.upload_ring_bytes;
     for (uint32_t i = 0; i < g_gpu->caps.frames_in_flight; i++) {
         const uint32_t usage = k_gpu_buffer_vertex | k_gpu_buffer_index | k_gpu_buffer_uniform | k_gpu_buffer_storage;
         if (g_xenos) {
-            g_rings[i].buffer = gpu_buffer_create(g_gpu, k_ring_size + k_vertex_cache_bytes, usage, k_gpu_memory_upload);
+            g_rings[i].buffer = gpu_buffer_create(g_gpu, g_ring_size + k_vertex_cache_bytes, usage, k_gpu_memory_upload);
             if (g_rings[i].buffer)
                 g_rings[i].vertices = (s_vertex_upload_cache *)calloc(1, sizeof(s_vertex_upload_cache));
         }
         if (!g_rings[i].buffer)
-            g_rings[i].buffer = gpu_buffer_create(g_gpu, k_ring_size, usage, k_gpu_memory_upload);
+            g_rings[i].buffer = gpu_buffer_create(g_gpu, g_ring_size, usage, k_gpu_memory_upload);
         if (g_rings[i].buffer == 0)
             return fail("frame ring", "buffer creation failed");
         g_rings[i].mapped = (uint8_t *)gpu_buffer_mapped(g_gpu, g_rings[i].buffer);
@@ -13438,7 +13446,7 @@ void xe_memexport_streams(const s_shader_pack_xenos &meta, const float *floats, 
 static bool xe_cached_vertex_upload(const uint8_t *src, uint32_t size, uint32_t lead, uint32_t *offset)
 {
     s_ring &ring = g_rings[gpu_frame_index(g_gpu)];
-    if (!ring.vertices || size < 32 || size > k_large_vertex_bytes || lead > k_ring_size)
+    if (!ring.vertices || size < 32 || size > k_large_vertex_bytes || lead > g_ring_size)
         return false;
     uint64_t first, last;
     memcpy(&first, src, sizeof(first));
@@ -13456,12 +13464,12 @@ static bool xe_cached_vertex_upload(const uint8_t *src, uint32_t size, uint32_t 
         if (entry.used_frame == g_frame_serial)
             return false;
         memcpy(shadow, src, size);
-        copy_upload_bytes(ring.mapped + k_ring_size + at, src, size);
+        copy_upload_bytes(ring.mapped + g_ring_size + at, src, size);
         entry.size = size;
         g_converted_bytes[k_converted_user_pointer] += size;
     }
     entry.used_frame = g_frame_serial;
-    *offset = k_ring_size + at;
+    *offset = g_ring_size + at;
     return true;
 }
 

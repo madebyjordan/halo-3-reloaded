@@ -844,6 +844,12 @@ static VkResult create_device(s_vulkan_backend *backend)
                 vulkan_log(backend, "vulkan: the device has no %s: no presentation", VK_KHR_SWAPCHAIN_EXTENSION_NAME);
         }
         backend->presentation = extension_count != 0;
+        // what the driver lets the game keep in VRAM (allocate_memory: system memory past it, not paging)
+        if (vk.vkGetPhysicalDeviceMemoryProperties2 != 0 &&
+            has_extension(available, count, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
+            extensions[extension_count++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;
+            backend->memory_budget = 1;
+        }
         if (want_checkpoints) {
             if (has_extension(available, count, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) {
                 extensions[extension_count++] = VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME;
@@ -928,6 +934,11 @@ static VkResult create_device(s_vulkan_backend *backend)
     backend->dynamic_depth_bias_enable =
         (backend->api_version >= VK_API_VERSION_1_3 || enabled.extended_dynamic_state2.extendedDynamicState2) &&
         vk.vkCmdSetDepthBiasEnable != 0;
+    {
+        int32_t budget_setting = 90;
+        environment_integer("HALO3_VULKAN_VRAM_BUDGET", &budget_setting);
+        backend->vram_budget_percent = budget_setting <= 0 ? 0u : budget_setting > 100 ? 100u : (uint32_t)budget_setting;
+    }
     {
         int32_t dynamic_setting = 1;
         environment_integer("HALO3_DYNAMIC_PIPELINES", &dynamic_setting);
@@ -1964,15 +1975,43 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
         // can use VRAM bandwidth without risking 256 MiB BAR0 exhaustion on non-ReBAR laptops.
         const uint32_t rebar_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        uint64_t bar_heap = 0;
         for (uint32_t i = 0; i < backend->memory_properties.memoryTypeCount; i++) {
             const VkMemoryType &mt = backend->memory_properties.memoryTypes[i];
             if ((mt.propertyFlags & rebar_flags) == rebar_flags &&
                 mt.heapIndex < backend->memory_properties.memoryHeapCount &&
-                backend->memory_properties.memoryHeaps[mt.heapIndex].size >= (1024ull << 20)) {
-                backend->rebar_upload = 1;
-                break;
-            }
+                backend->memory_properties.memoryHeaps[mt.heapIndex].size > bar_heap)
+                bar_heap = backend->memory_properties.memoryHeaps[mt.heapIndex].size;
         }
+        backend->rebar_upload = bar_heap >= (1024ull << 20);
+        // The pool of released buffers holds VRAM nothing uses: on a card with 2 GiB or less, a quarter as much.
+        uint64_t vram = 0;
+        for (uint32_t i = 0; i < backend->memory_properties.memoryHeapCount; i++)
+            if ((backend->memory_properties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) &&
+                backend->memory_properties.memoryHeaps[i].size > vram)
+                vram = backend->memory_properties.memoryHeaps[i].size;
+        backend->buffer_pool_limit = vram > (2048ull << 20) ? VULKAN_BUFFER_POOL_BYTES : VULKAN_BUFFER_POOL_BYTES / 4u;
+        // Without ReBAR the shader-read rings (every draw's constants and dynamic vertices) would sit in system memory
+        // and each draw would read them across PCIe: on a GCN1 card (HD 7750, 256 MiB BAR) that made the GPU frame
+        // 70-100 ms. Use the 256 MiB BAR window instead, with rings small enough that all frame slots take at most half
+        // of it (the driver uses the rest); what does not fit falls back to system memory (allocate_memory).
+        // HALO3_VULKAN_UPLOAD_VRAM=0 keeps them in system memory, =1 forces VRAM.
+        if (!backend->rebar_upload && bar_heap >= (128ull << 20)) {
+            uint32_t ring = 32u << 20;
+            while (ring > (8u << 20) && (uint64_t)backend->frame_count * (ring + (1u << 20)) > bar_heap / 2u)
+                ring /= 2u;
+            backend->rebar_upload = 1;
+            backend->upload_ring_bytes = ring;
+        }
+        int upload_vram = 0;
+        if (environment_integer("HALO3_VULKAN_UPLOAD_VRAM", &upload_vram)) {
+            backend->rebar_upload = upload_vram > 0 ? 1u : 0u;
+            if (!backend->rebar_upload)
+                backend->upload_ring_bytes = 0;
+        }
+        vulkan_log(backend, "vulkan: upload rings in %s (%u MiB BAR heap)%s",
+                   backend->rebar_upload ? "VRAM" : "system memory", (uint32_t)(bar_heap >> 20),
+                   backend->upload_ring_bytes != 0 ? ", smaller rings" : "");
     }
     if (result == VK_SUCCESS)
         result = create_command_objects(backend);
@@ -2162,6 +2201,31 @@ extern "C" uint32_t vulkan_find_memory_type(const s_vulkan_backend *backend, uin
     return find_memory_type_ex(backend, type_bits, required, preferred, 0);
 }
 
+// Whether `size` more bytes of memory type `type` would take its heap past HALO3_VULKAN_VRAM_BUDGET percent (default
+// 90, 0 off) of the driver's budget (VK_EXT_memory_budget). Only device-local heaps; the first time is logged.
+static bool vram_over_budget(s_vulkan_backend *backend, uint32_t type, VkDeviceSize size)
+{
+    if (!backend->memory_budget || backend->vram_budget_percent == 0 ||
+        !(backend->memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+        return false;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
+    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    VkPhysicalDeviceMemoryProperties2 query = {};
+    query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+    query.pNext = &budget;
+    backend->vk.vkGetPhysicalDeviceMemoryProperties2(backend->physical_device, &query);
+    const uint32_t heap = backend->memory_properties.memoryTypes[type].heapIndex;
+    if (budget.heapBudget[heap] == 0)
+        return false; // not reported
+    const bool over = budget.heapUsage[heap] + size > budget.heapBudget[heap] / 100u * backend->vram_budget_percent;
+    if (over && !backend->vram_budget_logged) {
+        backend->vram_budget_logged = 1;
+        vulkan_log(backend, "vulkan: VRAM budget reached (heap %u: %u of %u MiB used); further allocations in system "
+                   "memory", heap, (uint32_t)(budget.heapUsage[heap] >> 20), (uint32_t)(budget.heapBudget[heap] >> 20));
+    }
+    return over;
+}
+
 // Allocates memory for a resource or a sampled-texture slab. Warn near the device's allocation-count limit.
 static VkDeviceMemory allocate_memory(s_vulkan_backend *backend, const VkMemoryRequirements &requirements,
                                       uint32_t required, uint32_t preferred, uint32_t *out_flags,
@@ -2191,7 +2255,41 @@ static VkDeviceMemory allocate_memory(s_vulkan_backend *backend, const VkMemoryR
         allocate.pNext = &allocate_flags;
     }
     VkDeviceMemory memory = VK_NULL_HANDLE;
-    VkResult result = backend->vk.vkAllocateMemory(backend->device, &allocate, 0, &memory);
+    // Past the driver's VRAM budget an allocation still succeeds on older Windows driver models, and the OS then pages
+    // VRAM in and out (frames of seconds on a 1 GiB card). Near the budget it goes to system memory instead, as when
+    // the allocation fails.
+    VkResult result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const uint32_t chosen = type;
+    const bool over_budget = vram_over_budget(backend, type, requirements.size);
+    if (!over_budget)
+        result = backend->vk.vkAllocateMemory(backend->device, &allocate, 0, &memory);
+    // VRAM full (1 GiB cards): fall back to a system-memory type the resource allows, with the other required flags,
+    // rather than failing (and retrying) every frame.
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+        (backend->memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+        const uint32_t host_required = required & ~(uint32_t)VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        for (uint32_t i = 0; i < backend->memory_properties.memoryTypeCount; i++) {
+            const uint32_t flags = backend->memory_properties.memoryTypes[i].propertyFlags;
+            if ((requirements.memoryTypeBits & (1u << i)) == 0 || (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+                (flags & host_required) != host_required)
+                continue;
+            allocate.memoryTypeIndex = i;
+            result = backend->vk.vkAllocateMemory(backend->device, &allocate, 0, &memory);
+            if (result == VK_SUCCESS) {
+                if (!backend->vram_overflow_logged) {
+                    backend->vram_overflow_logged = 1;
+                    vulkan_log(backend, "vulkan: VRAM full; placing further allocations in system memory");
+                }
+                type = i;
+            }
+            break;
+        }
+    }
+    if (result != VK_SUCCESS && over_budget) { // no system-memory type allowed: VRAM after all
+        type = chosen;
+        allocate.memoryTypeIndex = chosen;
+        result = backend->vk.vkAllocateMemory(backend->device, &allocate, 0, &memory);
+    }
     if (result != VK_SUCCESS) {
         vulkan_log(backend, "vulkan: vkAllocateMemory(%u bytes) failed: %s", (uint32_t)requirements.size,
                    vulkan_result_string(result));
@@ -2351,12 +2449,12 @@ static void buffer_release(s_vulkan_backend *backend, s_vulkan_buffer *buffer)
 {
     if (buffer == 0)
         return;
-    if (buffer->size > VULKAN_BUFFER_POOL_BYTES / 4u || backend->buffer_addresses) {
+    if (buffer->size > backend->buffer_pool_limit / 4u || backend->buffer_addresses) {
         vulkan_buffer_destroy(backend, buffer);
         return;
     }
     while (backend->buffer_pool_count != 0 && (backend->buffer_pool_count == VULKAN_BUFFER_POOL_CAPACITY ||
-                                               backend->buffer_pool_bytes + buffer->size > VULKAN_BUFFER_POOL_BYTES))
+                                               backend->buffer_pool_bytes + buffer->size > backend->buffer_pool_limit))
         buffer_pool_destroy_oldest(backend);
     s_vulkan_pooled_buffer &slot = backend->buffer_pool[backend->buffer_pool_count++];
     slot.buffer = buffer;

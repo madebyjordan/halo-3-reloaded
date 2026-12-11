@@ -1273,6 +1273,7 @@ extern "C" gpu_result vulkan_gpu_backend_create(const s_gpu_backend_create_info 
     caps.shader_module_format = SHADER_PACK_MODULE_FORMAT_SPIRV;
     caps.pipeline_cache_file = gpu_backend_pipeline_cache_file(k_gpu_backend_vulkan);
     caps.frames_in_flight = self->vk->frame_count;
+    caps.upload_ring_bytes = self->vk->upload_ring_bytes;
     caps.uniform_offset_alignment = limits.minUniformBufferOffsetAlignment <= 0xffffffffu
                                         ? (uint32_t)limits.minUniformBufferOffsetAlignment : 0xffffffffu;
     caps.depth_stencil_format = gpu_format_from_vulkan(device.depth_format);

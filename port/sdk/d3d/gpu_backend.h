@@ -324,6 +324,8 @@ struct s_gpu_caps {
     uint32_t shader_module_format;    /* SHADER_PACK_MODULE_FORMAT_SPIRV / _DXIL (port/shaders/shader_pack.h) */
     const char *pipeline_cache_file;  /* the data file of its pipeline cache blob ("pipeline_cache.bin") */
     uint32_t frames_in_flight;        /* frame slots: gpu_frame_index is 0 .. frames_in_flight - 1 (<= GPU_FRAMES_MAX) */
+    uint32_t upload_ring_bytes;       /* the size the frontend's per-frame upload ring should have, 0: its default
+                                         (smaller where upload memory is a scarce VRAM window: a non-ReBAR BAR heap) */
     uint32_t uniform_offset_alignment;/* bind offsets of uniform buffers are multiples of this (<= 4096) */
     uint32_t depth_stencil_format;    /* e_gpu_format of depth / stencil targets (d32_sfloat_s8_uint, else d24) */
     uint32_t validation;              /* the API's validation layer is on */

@@ -5595,6 +5595,7 @@ extern "C" gpu_result d3d12_gpu_backend_create(const s_gpu_backend_create_info *
     caps.shader_module_format = SHADER_PACK_MODULE_FORMAT_DXIL;
     caps.pipeline_cache_file = gpu_backend_pipeline_cache_file(k_gpu_backend_d3d12);
     caps.frames_in_flight = d->frame_count;
+    caps.upload_ring_bytes = 0;
     caps.uniform_offset_alignment = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
     caps.depth_stencil_format = d->depth_format;
     caps.validation = d->debug != 0;

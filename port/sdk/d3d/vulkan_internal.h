@@ -427,7 +427,13 @@ struct s_vulkan_backend {
                                            dynamic monolithic pipeline keeps depth bias on and sets 0 to disable it */
     struct s_vulkan_descriptor_pools texture_set_pools; /* vulkan_texture_set_allocate */
     struct s_vulkan_descriptor_pools free_texture_pools; /* reset and reused instead of vkDestroyDescriptorPool */
-    uint32_t rebar_upload;                        /* nonzero when a >=1 GiB DEVICE_LOCAL|HOST_VISIBLE|COHERENT heap exists */
+    uint32_t rebar_upload;                        /* shader-read upload rings in DEVICE_LOCAL|HOST_VISIBLE|COHERENT memory */
+    uint32_t upload_ring_bytes;                   /* s_gpu_caps::upload_ring_bytes: 0, or the size that fits the BAR heap */
+    uint32_t buffer_pool_limit;                   /* bytes the buffer pool keeps: VULKAN_BUFFER_POOL_BYTES, less on small VRAM */
+    uint32_t vram_overflow_logged;                /* nonzero once an allocation fell back to system memory */
+    uint32_t memory_budget;                       /* VK_EXT_memory_budget enabled (vram_over_budget) */
+    uint32_t vram_budget_percent;                 /* HALO3_VULKAN_VRAM_BUDGET: share of the budget VRAM takes (0 off) */
+    uint32_t vram_budget_logged;                  /* nonzero once the budget sent an allocation to system memory */
     struct s_vulkan_image_pass image_passes[k_vulkan_image_pass_count]; /* the backend's own compute passes */
 #ifdef HALO3_64BIT
     struct s_vulkan_buffer *depth_gather_buffer;
