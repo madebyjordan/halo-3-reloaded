@@ -147,7 +147,7 @@ fi
     retail_pe=/retail/default.pe
     if [[ ! -f $retail_pe ]]; then
       mkdir -p /tmp/halo3-xex
-      odin build /src/port/tools/xex2pe -out:/tmp/halo3-xex/xex2pe -o:speed
+      odin build /src/port/tools/xex2pe -out:/tmp/halo3-xex/xex2pe -o:speed -microarch:x86-64
       /tmp/halo3-xex/xex2pe /retail/default.xex /tmp/halo3-xex/default.pe
       retail_pe=/tmp/halo3-xex/default.pe
     fi
@@ -169,7 +169,7 @@ fi
       for sz in 16 32 48 64 128 256 512; do
         rsvg-convert -w "$sz" -h "$sz" /src/port/packaging/halo3.svg -o "$ICON_DIR/halo3_${sz}.png"
       done
-      odin build /src/port/tools/png2ico -out:"$ICON_DIR/png2ico" -o:speed
+      odin build /src/port/tools/png2ico -out:"$ICON_DIR/png2ico" -o:speed -microarch:x86-64
       "$ICON_DIR/png2ico" "$ICON_DIR/halo3.ico" \
         "$ICON_DIR/halo3_16.png" "$ICON_DIR/halo3_32.png" \
         "$ICON_DIR/halo3_48.png" "$ICON_DIR/halo3_64.png" \
@@ -248,11 +248,11 @@ fi
         -fuse-ld=lld -Wl,--build-id=sha1 \
         /src/port/tools/extract-odst-dlc/extract_odst_dlc.c -o "$tdir/extract-odst-dlc"
       for t in xiso xex2pe; do
-        odin build "/src/port/tools/$t" -out:"$tdir/$t" -o:speed \
+        odin build "/src/port/tools/$t" -out:"$tdir/$t" -o:speed -microarch:x86-64 \
           -extra-linker-flags:"-fuse-ld=lld -Wl,--build-id=sha1"
       done
       # Link shaderpack against static /opt/static-zlib/linux/libz.a (zero libz.so.1 runtime dependency).
-      odin build /src/port/tools/shaderpack -build-mode:obj -out:"$tdir/shaderpack.o" -o:speed
+      odin build /src/port/tools/shaderpack -build-mode:obj -out:"$tdir/shaderpack.o" -o:speed -microarch:x86-64
       clang --target=x86_64-linux-gnu -fuse-ld=lld -Wl,--build-id=sha1 \
         -o "$tdir/shaderpack" "$tdir/shaderpack.o" "$HALO3_STATIC_ZLIB_LINUX" -lpthread -lm -ldl
     }
@@ -283,7 +283,7 @@ fi
         "$MINGW64_LIB/libkernel32.a"
 
       for t in xiso xex2pe shaderpack; do
-        odin build "/src/port/tools/$t" -target:windows_amd64 -build-mode:obj -out:"$wdir/$t.obj" -o:speed
+        odin build "/src/port/tools/$t" -target:windows_amd64 -build-mode:obj -out:"$wdir/$t.obj" -o:speed -microarch:x86-64
       done
       link_win64_tool() {
         local name=$1; shift
