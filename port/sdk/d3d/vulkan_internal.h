@@ -438,6 +438,11 @@ struct s_vulkan_backend {
                                                      in that recording */
     uint32_t descriptor_pool_failures;            /* failures since the last log line */
     uint32_t submit_failures;                     /* consecutive failed frame submissions */
+    /* vram_over_budget's copy of the driver's budget, queried again each frame or after 64 device-local allocations
+     * (on Windows each query goes to the kernel driver); budget_added: what this backend allocated since */
+    VkDeviceSize budget_heap[VK_MAX_MEMORY_HEAPS], budget_usage[VK_MAX_MEMORY_HEAPS];
+    VkDeviceSize budget_added[VK_MAX_MEMORY_HEAPS];
+    uint32_t budget_serial, budget_queries_left;
     struct s_vulkan_image_pass image_passes[k_vulkan_image_pass_count]; /* the backend's own compute passes */
 #ifdef HALO3_64BIT
     struct s_vulkan_buffer *depth_gather_buffer;

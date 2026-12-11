@@ -2294,20 +2294,33 @@ static bool vram_over_budget(s_vulkan_backend *backend, uint32_t type, VkDeviceS
     if (!backend->memory_budget || backend->vram_budget_percent == 0 ||
         !(backend->memory_properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
         return false;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
-    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
-    VkPhysicalDeviceMemoryProperties2 query = {};
-    query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
-    query.pNext = &budget;
-    backend->vk.vkGetPhysicalDeviceMemoryProperties2(backend->physical_device, &query);
+    // The query reaches the kernel driver on Windows: one per frame (or per 64 allocations while loading), with what
+    // this backend allocated since added to the usage it reported.
+    if (backend->budget_serial != backend->frame_serial || backend->budget_queries_left == 0) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
+        budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+        VkPhysicalDeviceMemoryProperties2 query = {};
+        query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        query.pNext = &budget;
+        backend->vk.vkGetPhysicalDeviceMemoryProperties2(backend->physical_device, &query);
+        memcpy(backend->budget_heap, budget.heapBudget, sizeof(backend->budget_heap));
+        memcpy(backend->budget_usage, budget.heapUsage, sizeof(backend->budget_usage));
+        memset(backend->budget_added, 0, sizeof(backend->budget_added));
+        backend->budget_serial = backend->frame_serial;
+        backend->budget_queries_left = 64;
+    }
+    backend->budget_queries_left--;
     const uint32_t heap = backend->memory_properties.memoryTypes[type].heapIndex;
-    if (budget.heapBudget[heap] == 0)
+    if (backend->budget_heap[heap] == 0)
         return false; // not reported
-    const bool over = budget.heapUsage[heap] + size > budget.heapBudget[heap] / 100u * backend->vram_budget_percent;
+    const VkDeviceSize used = backend->budget_usage[heap] + backend->budget_added[heap];
+    const bool over = used + size > backend->budget_heap[heap] / 100u * backend->vram_budget_percent;
+    if (!over)
+        backend->budget_added[heap] += size; // the allocation that follows (counted even if the driver then fails it)
     if (over && !backend->vram_budget_logged) {
         backend->vram_budget_logged = 1;
         vulkan_log(backend, "vulkan: VRAM budget reached (heap %u: %u of %u MiB used); further allocations in system "
-                   "memory", heap, (uint32_t)(budget.heapUsage[heap] >> 20), (uint32_t)(budget.heapBudget[heap] >> 20));
+                   "memory", heap, (uint32_t)(used >> 20), (uint32_t)(backend->budget_heap[heap] >> 20));
     }
     return over;
 }
