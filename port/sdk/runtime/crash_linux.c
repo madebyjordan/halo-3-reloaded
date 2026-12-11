@@ -18,11 +18,16 @@
 
 static void port_write_hex(unsigned long value)
 {
-    char text[11] = "0x00000000";
-    for (int i = 9; i >= 2; i--, value >>= 4)
+    // every digit of the pointer: 8 cut a 64-bit address to its low half, which no link map resolves
+    char text[2 + 2 * sizeof(unsigned long) + 1];
+    text[0] = '0'; text[1] = 'x'; text[sizeof(text) - 1] = 0;
+    for (int i = (int)sizeof(text) - 2; i >= 2; i--, value >>= 4)
         text[i] = "0123456789abcdef"[value & 15];
     port_write_error(text);
 }
+
+// The executable's load address (the linker defines __executable_start): a PIE address minus it is the link map's.
+extern char __executable_start[];
 
 // A frame is followed only while its two words are mapped: mincore fails with ENOMEM on an unmapped page.
 static int port_readable(const void *address)
@@ -67,6 +72,8 @@ static void port_crash_handler(int signal_number, siginfo_t *info, void *context
                      : signal_number == SIGILL ? "SIGILL" : "SIGFPE");
     port_write_error(" at address ");
     port_write_hex((unsigned long)info->si_addr);
+    port_write_error("\nport: image base ");
+    port_write_hex((unsigned long)__executable_start);
     port_write_error("\n");
     port_write_frames((unsigned long)uc->uc_mcontext.gregs[PORT_REG_IP], (unsigned long)uc->uc_mcontext.gregs[PORT_REG_BP]);
     // the words at the stack pointer: a call through a bad pointer leaves its caller's return address on top, where
