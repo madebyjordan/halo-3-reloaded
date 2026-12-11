@@ -65,6 +65,7 @@ enum { UPDATE_IDLE, UPDATE_STARTING, UPDATE_DOWNLOADING, UPDATE_INSTALLING };
 
 #include "../shaders/shader_pack.h"
 #include "../shaders/xenos_spirv_abi.h"
+#include "launcher_vulkan_probe.h"
 
 #define PATH_CAP 2048
 #define CMD_CAP 12288
@@ -796,7 +797,8 @@ static int shader_pack_abi(const wchar_t *path) {
     int version_abi;
     if (header.v3.version == SHADER_PACK_VERSION_XENOS && header.v3.module_count && header.v3.xenos_count) {
         version_abi = (int)header.v3.abi_version;
-        if (version_abi != XE_ABI_VERSION && version_abi != XE_ABI_VERSION_BINDLESS) goto done;
+        if (version_abi != XE_ABI_VERSION && version_abi != XE_ABI_VERSION_BINDLESS &&
+            version_abi != XE_ABI_VERSION_VIEWS) goto done;
         header_size = version_abi == XE_ABI_VERSION_BINDLESS ? sizeof(struct s_shader_pack_file_header_v3_abi6)
                                                             : sizeof(header.v3);
         blob_offset = header.v3.blob_offset;
@@ -857,8 +859,33 @@ static const wchar_t *external_disc_path(const wchar_t *disc) {
     return _wcsicmp(disc, cached) == 0 ? L"" : disc;
 }
 
+// The ABI of the managed pack for this PC (launcher_vulkan_probe.h): HALO3_XENOS_ABI=5 / 7, else the probe; once.
+static int managed_pack_abi(void) {
+    static int abi;
+    if (abi) return abi;
+    wchar_t text[16];
+    DWORD len = GetEnvironmentVariableW(L"HALO3_XENOS_ABI", text, 16);
+    if (len == 1 && (text[0] == L'5' || text[0] == L'7')) {
+        abi = text[0] == L'7' ? XE_ABI_VERSION_VIEWS : XE_ABI_VERSION;
+        return abi;
+    }
+    int device = -1;
+    len = GetEnvironmentVariableW(L"HALO3_VULKAN_DEVICE", text, 16);
+    if (len > 0 && len < 16) device = _wtoi(text);
+    abi = XE_ABI_VERSION;
+    HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
+    if (loader) {
+        PFN_vkGetInstanceProcAddr get_proc = NULL;
+        FARPROC proc = GetProcAddress(loader, "vkGetInstanceProcAddr");
+        memcpy(&get_proc, &proc, sizeof(proc));
+        abi = launcher_vulkan_probe_abi(get_proc, device);
+        FreeLibrary(loader);
+    }
+    return abi;
+}
+
 static int managed_pack_current(void) {
-    if (shader_pack_abi(g_cfg.shader_pack) != XE_ABI_VERSION) return 0;
+    if (shader_pack_abi(g_cfg.shader_pack) != managed_pack_abi()) return 0;
     wchar_t pack_dir[PATH_CAP], sidecar[PATH_CAP], text[64];
     parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
     if (g_cfg.shader_abi[0]) {
@@ -1373,7 +1400,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
             !join_path(shaderpack, PATH_CAP, g_cfg.bin_dir, L"shaderpack.exe") ||
             !prepare_setup_file(output, pack_dir, L"halo3_shaders.pack") ||
             !format_wide(jobs, 32, L"%d", g_cfg.jobs) ||
-            !format_wide(abi, 8, L"%d", XE_ABI_VERSION))
+            !format_wide(abi, 8, L"%d", managed_pack_abi()))
             goto staging_failed;
         if (!format_wide(pack_manifest, PATH_CAP, L"%ls.tsv", output->tmp)) {
             pack_manifest[0] = 0;
@@ -1392,7 +1419,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         last_err[0] = 0;
         rc = run_tool_with_progress(argv, log_file, shader_start, 99, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
-        if (rc != 0 || shader_pack_abi(output->tmp) != XE_ABI_VERSION) {
+        if (rc != 0 || shader_pack_abi(output->tmp) != managed_pack_abi()) {
             ui_set_status(0, 1, L"The shaders could not be built",
                           rc != 0 && last_err[0] ? last_err : L"setup.log in the data folder has the details.");
             goto finish;

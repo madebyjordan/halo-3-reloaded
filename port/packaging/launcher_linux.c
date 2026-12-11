@@ -47,6 +47,7 @@
 
 #include "../shaders/shader_pack.h"
 #include "../shaders/xenos_spirv_abi.h"
+#include "launcher_vulkan_probe.h"
 
 #define PATH_CAP 2048
 #define GAMERTAG_MAX 15
@@ -642,6 +643,28 @@ static int has_vulkan_loader(void) {
     return 1;
 }
 
+// The ABI of the managed pack for this PC (launcher_vulkan_probe.h): HALO3_XENOS_ABI=5 / 7, else the probe; once.
+static int managed_pack_abi(void) {
+    static int abi;
+    if (abi) return abi;
+    const char *forced = getenv("HALO3_XENOS_ABI");
+    if (forced && (strcmp(forced, "5") == 0 || strcmp(forced, "7") == 0)) {
+        abi = forced[0] == '7' ? XE_ABI_VERSION_VIEWS : XE_ABI_VERSION;
+        return abi;
+    }
+    const char *device = getenv("HALO3_VULKAN_DEVICE");
+    abi = XE_ABI_VERSION;
+    void *loader = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (loader) {
+        PFN_vkGetInstanceProcAddr get_proc = NULL;
+        void *symbol = dlsym(loader, "vkGetInstanceProcAddr");
+        memcpy(&get_proc, &symbol, sizeof(symbol));
+        abi = launcher_vulkan_probe_abi(get_proc, device && *device ? atoi(device) : -1);
+        dlclose(loader);
+    }
+    return abi;
+}
+
 static int valid_pe(const char *path) {
     if (!file_exists(path)) return 0;
     FILE *f = fopen(path, "rb");
@@ -680,7 +703,8 @@ static int shader_pack_abi(const char *path) {
     int version_abi;
     if (header.v3.version == SHADER_PACK_VERSION_XENOS && header.v3.module_count && header.v3.xenos_count) {
         version_abi = (int)header.v3.abi_version;
-        if (version_abi != XE_ABI_VERSION && version_abi != XE_ABI_VERSION_BINDLESS) goto done;
+        if (version_abi != XE_ABI_VERSION && version_abi != XE_ABI_VERSION_BINDLESS &&
+            version_abi != XE_ABI_VERSION_VIEWS) goto done;
         header_size = version_abi == XE_ABI_VERSION_BINDLESS ? sizeof(struct s_shader_pack_file_header_v3_abi6)
                                                             : sizeof(header.v3);
         blob_offset = header.v3.blob_offset;
@@ -740,7 +764,7 @@ static const char *external_disc_path(const char *disc) {
 }
 
 static int managed_pack_current(void) {
-    if (shader_pack_abi(g_cfg.shader_pack) != XE_ABI_VERSION) return 0;
+    if (shader_pack_abi(g_cfg.shader_pack) != managed_pack_abi()) return 0;
     char pack_dir[PATH_CAP], sidecar[PATH_CAP], text[64];
     parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
     if (g_cfg.shader_abi[0]) {
@@ -1215,7 +1239,7 @@ static void *setup_worker_proc(void *arg) {
             !join_path(shaderpack, PATH_CAP, g_cfg.bin_dir, "shaderpack") ||
             !prepare_setup_file(output, pack_dir, "halo3_shaders.pack") ||
             snprintf(jobs, sizeof(jobs), "%d", g_cfg.jobs) >= (int)sizeof(jobs) ||
-            snprintf(abi, sizeof(abi), "%d", XE_ABI_VERSION) >= (int)sizeof(abi))
+            snprintf(abi, sizeof(abi), "%d", managed_pack_abi()) >= (int)sizeof(abi))
             goto staging_failed;
         if (snprintf(pack_manifest, PATH_CAP, "%s.tsv", output->tmp) >= PATH_CAP) {
             pack_manifest[0] = 0;
@@ -1234,7 +1258,7 @@ static void *setup_worker_proc(void *arg) {
         last_err[0] = 0;
         rc = run_tool_with_progress(argv, log_file, shader_start, 99, label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
-        if (rc != 0 || shader_pack_abi(output->tmp) != XE_ABI_VERSION) {
+        if (rc != 0 || shader_pack_abi(output->tmp) != managed_pack_abi()) {
             ui_set_status(0, 1, "Shader Compilation Failed",
                           rc != 0 && last_err[0] ? last_err : "The helper did not produce a valid ABI 5 shader pack. See setup.log for details.");
             goto finish;
