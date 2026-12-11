@@ -1,7 +1,11 @@
 package xenos
 
 // Minimal SPIR-V 1.6 module builder: logical sections, type / constant deduplication, a linear function body with
-// a separate variable block for the entry block (OpVariable Function must come first).
+// a separate variable block for the entry block (OpVariable Function must come first). SPIR-V 1.5 (Vulkan 1.2) on
+// request (Builder.version): the module then declares the extensions of what 1.6 has in core.
+
+SPIRV_VERSION_1_5 :: 0x00010500
+SPIRV_VERSION_1_6 :: 0x00010600
 
 Op :: enum u16 {
 	Nop = 0, Name = 5, MemberName = 6, Extension = 10, ExtInstImport = 11, ExtInst = 12, MemoryModel = 14, EntryPoint = 15,
@@ -61,6 +65,7 @@ Const_Key :: struct {
 }
 
 Builder :: struct {
+	version:      u32, // SPIRV_VERSION_*; 0: 1.6
 	bound:        u32,
 	capabilities: [dynamic]u32,
 	extensions:   [dynamic]u32,
@@ -374,8 +379,18 @@ if_end :: proc(b: ^Builder, f: If) {
 
 // assemble the module
 builder_finish :: proc(b: ^Builder, allocator := context.allocator) -> []u32 {
+	version := b.version != 0 ? b.version : SPIRV_VERSION_1_6
+	if version < SPIRV_VERSION_1_6 {
+		// DemoteToHelperInvocation is core in 1.6, SPV_EXT_demote_to_helper_invocation before
+		for i := 0; i < len(b.capabilities); i += 2 {
+			if b.capabilities[i + 1] == 5379 {
+				ws := str_words("SPV_EXT_demote_to_helper_invocation")
+				emitv(&b.extensions, .Extension, {}, ws[:])
+			}
+		}
+	}
 	out := make([dynamic]u32, allocator)
-	append(&out, 0x07230203, 0x00010600, 0x00080001 /* generator: none registered */, b.bound + 1, 0)
+	append(&out, 0x07230203, version, 0x00080001 /* generator: none registered */, b.bound + 1, 0)
 	append(&out, ..b.capabilities[:])
 	append(&out, ..b.extensions[:])
 	append(&out, ..b.imports[:])

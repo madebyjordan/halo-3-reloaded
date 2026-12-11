@@ -57,6 +57,7 @@ T :: struct {
 	stage:        Stage,
 	model:        Exec_Model,
 	abi6:         bool,
+	views:        bool, // ABI 7: vertex streams and memexport destinations as set 2's storage buffers
 	meta:         Meta,
 	err:          string,
 	// types
@@ -94,6 +95,9 @@ T :: struct {
 	t_word_ptr:   u32, // pointer PhysicalStorageBuffer uint
 	t_row_ptr:    u32, // pointer PhysicalStorageBuffer vec4
 	t_address_sum: u32, // pair of uint (sum, carry)
+	// ABI 7: set 2's storage buffer arrays (XeWords streams[16], exports[4]) and pointer StorageBuffer uint
+	v_streams, v_exports: u32,
+	t_sb_word:    u32,
 	// control flow
 	l_header, l_continue, l_merge, l_sw_merge, l_end: u32,
 	case_labels:  map[int]u32,
@@ -108,12 +112,13 @@ T :: struct {
 
 translate :: proc(c: ^Container, p: ^Program, allocator := context.allocator, abi: u32 = ABI_VERSION) -> (res: Result) {
 	context.allocator = allocator
-	if abi != ABI_VERSION && abi != ABI_VERSION_BINDLESS {
+	if abi != ABI_VERSION && abi != ABI_VERSION_BINDLESS && abi != ABI_VERSION_VIEWS {
 		return Result{error = "unsupported Xenos SPIR-V ABI"}
 	}
 	t: T
 	t.c, t.p, t.stage = c, p, c.stage
 	t.abi6 = abi == ABI_VERSION_BINDLESS
+	t.views = abi == ABI_VERSION_VIEWS
 	t.meta.param_gen = -1
 	t.model = exec_model(c, p)
 	if t.model == .Tess_Eval {capability(&t.b, 3)}
@@ -149,9 +154,13 @@ translate :: proc(c: ^Container, p: ^Program, allocator := context.allocator, ab
 	t.t_pf_v4 = type_ptr(b, .Function, t.t_v4)
 
 	capability(b, 1) // Shader
-	needs_bda := t.abi6 || (c.stage == .Vertex && p.vfetch_count > 0) || p.memexport
-	t.meta.uses_bda = needs_bda
-	if needs_bda {
+	needs_memory := t.abi6 || (c.stage == .Vertex && p.vfetch_count > 0) || p.memexport
+	t.meta.uses_bda = needs_memory && !t.views
+	if t.views {
+		// Vulkan 1.2: SPIR-V 1.5, guest memory through set 2 (declare_memory_views)
+		b.version = SPIRV_VERSION_1_5
+		emit(&b.memory_model, .MemoryModel, 0, 1) // Logical, GLSL450
+	} else if needs_memory {
 		capability(b, 5347) // PhysicalStorageBufferAddresses
 		emit(&b.memory_model, .MemoryModel, 5348, 1) // PhysicalStorageBuffer64, GLSL450
 		w := type_struct(b, type_get(b, .TypeRuntimeArray, t.t_u))
@@ -167,6 +176,7 @@ translate :: proc(c: ^Container, p: ^Program, allocator := context.allocator, ab
 	}
 
 	declare_uniforms(&t)
+	if t.views && needs_memory {declare_memory_views(&t)}
 	if t.abi6 {
 		declare_push_constants(&t)
 		declare_bindless(&t)
@@ -432,6 +442,36 @@ declare_uniforms :: proc(t: ^T) {
 	if t.stage == .Vertex && t.p.vfetch_count > 0 {
 		t.u_vf = ubo(t, BINDING_VERTEX_FETCH, "XeVertexFetch", {type_array(b, uv4, 16, 16), type_array(b, uv4, 32, 16), type_array(b, uv4, 32, 16), type_array(b, t.t_v4, 32, 16)},
 			{0, 256, 768, 1280}, {"stream", "element", "unpack", "denominator"})
+	}
+}
+
+// ABI 7: set 2's storage buffers, the vertex streams a vertex shader fetches from (read-only) and the memexport
+// destinations; both arrays of XeWords { uint d[]; } indexed by a dynamically uniform stream / entry index.
+@(private)
+declare_memory_views :: proc(t: ^T) {
+	b := &t.b
+	capability(b, 30) // StorageBufferArrayDynamicIndexing
+	words := type_get(b, .TypeRuntimeArray, t.t_u)
+	decorate(b, words, .ArrayStride, 4)
+	w := type_struct(b, words)
+	decorate(b, w, .Block)
+	member_decorate(b, w, 0, .Offset, 0)
+	name(b, w, "XeWords")
+	t.t_sb_word = type_ptr(b, .StorageBuffer, t.t_u)
+	if t.stage == .Vertex && t.p.vfetch_count > 0 {
+		t.v_streams = global_var(b, .StorageBuffer, type_array(b, w, MEMORY_STREAMS))
+		decorate(b, t.v_streams, .DescriptorSet, SET_MEMORY)
+		decorate(b, t.v_streams, .Binding, BINDING_STREAMS)
+		decorate(b, t.v_streams, .NonWritable)
+		name(b, t.v_streams, "xe_vertex_streams")
+		append(&t.interface, t.v_streams)
+	}
+	if t.p.memexport {
+		t.v_exports = global_var(b, .StorageBuffer, type_array(b, w, MEMORY_EXPORTS))
+		decorate(b, t.v_exports, .DescriptorSet, SET_MEMORY)
+		decorate(b, t.v_exports, .Binding, BINDING_EXPORTS)
+		name(b, t.v_exports, "xe_memexport_buffers")
+		append(&t.interface, t.v_exports)
 	}
 }
 

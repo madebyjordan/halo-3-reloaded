@@ -16,7 +16,8 @@
 //     --xenos          build the version 3 pack instead (xenos.odin): every retail shader translated from its Xenos
 //                      microcode to SPIR-V by port/tools/xenos_spirv, no HLSL or DXC (default --out
 //                      tmp/shaders-work/halo3_shaders_xenos.pack); takes --maps / --all, --maps-dir, --executable, -j
-//     --xenos-abi 5|6  select the Xenos SPIR-V ABI (default 5)
+//     --xenos-abi 5|6|7  select the Xenos SPIR-V ABI (default 5; 7: ABI 5 as Vulkan 1.2 SPIR-V 1.5 with storage
+//                      buffers instead of device addresses, for devices without bufferDeviceAddress)
 //     --xenos-modules DIR  with --xenos: also write every unique module as DIR/<module index>.spv (validation)
 //     --dxil           build the version 4 pack for Direct3D 12 instead (dxil.odin): every retail shader translated by
 //                      port/tools/xenos_spirv's HLSL backend (checked against its SPIR-V translation) and compiled to
@@ -143,7 +144,7 @@ Options :: struct {
 	cache_dir: string,
 	only:      [dynamic]string,
 	xenos:     bool, // --xenos: the version 3 pack from the retail microcode (xenos.odin)
-	xenos_abi: u32, // --xenos-abi 5|6
+	xenos_abi: u32, // --xenos-abi 5|6|7
 	xenos_modules: string, // --xenos-modules DIR: also write each unique module as DIR/<index>.spv (spirv-val)
 	xenos_no_opt: bool, // --no-opt: skip spirv-opt -O on --xenos modules
 	dxil:      bool, // --dxil: the version 4 pack, the retail microcode translated to HLSL and compiled to DXIL (dxil.odin)
@@ -184,7 +185,8 @@ main :: proc() {
 			switch value(args, &i) {
 			case "5": opts.xenos_abi = xenos.ABI_VERSION
 			case "6": opts.xenos_abi = xenos.ABI_VERSION_BINDLESS
-			case: fail("--xenos-abi must be 5 or 6")
+			case "7": opts.xenos_abi = xenos.ABI_VERSION_VIEWS
+			case: fail("--xenos-abi must be 5, 6 or 7")
 			}
 			opts.xenos = true
 		case "--xenos-modules": opts.xenos_modules = value(args, &i)

@@ -26,6 +26,12 @@
  *   (bufferDeviceAddress, core and mandatory in Vulkan 1.3).
  *   ABI 6 replaces float bindings 1 and 2 with immutable arena chunks. Its push constants hold the arena
  *   base address and stage-local chunk, image and sampler table offsets. Set 1 uses five descriptor arrays.
+ *   ABI 7 is ABI 5 for Vulkan 1.2 devices without bufferDeviceAddress (SPIR-V 1.5): the vertex streams and
+ *   memexport destinations are storage buffers, the Direct3D 12 tables below as
+ *   set 2  guest memory (STORAGE_BUFFER, whole buffers), stage flags VS|TES|FS|CS
+ *          binding 0  16 streams  xe_vertex_stream s reads streams[s]: address_lo = the byte offset of vertex 0
+ *          binding 1  4 exports   xe_system.memexport entry e writes exports[e] at byte offset z
+ *   (gpu_cmd_xenos_bind_memory fills them).
  *
  * Interface locations (VS out / TES out / PS in) by semantic: TEXCOORDn -> n (0-15), COLORn -> 16+n,
  * POSITIONn -> 20+(n&3), NORMALn -> 24+(n&1), TANGENT 26, BINORMAL 27, BLENDWEIGHT 28, BLENDINDICES 29, FOG 30,
@@ -39,6 +45,7 @@
 
 #define XE_ABI_VERSION 5
 #define XE_ABI_VERSION_BINDLESS 6
+#define XE_ABI_VERSION_VIEWS 7 /* ABI 5 with set 2 (storage buffers) instead of device addresses */
 
 #define XE_V6_CHUNK_BYTES 64u
 #define XE_V6_CHUNK_COUNT 65536u
@@ -71,6 +78,10 @@ static_assert(XE_V6_CHUNK_COUNT * XE_V6_CHUNK_BYTES == XE_V6_ZERO_TABLE, "ABI 6 
 
 #define XE_SET_CONSTANTS 0
 #define XE_SET_TEXTURES 1
+#define XE_SET_MEMORY 2   /* ABI 7 */
+
+#define XE_BINDING_STREAMS 0 /* set 2: XE_D3D12_VERTEX_STREAMS storage buffers */
+#define XE_BINDING_EXPORTS 1 /* set 2: XE_D3D12_MEMEXPORT_BUFFERS storage buffers */
 
 #define XE_BINDING_SYSTEM 0
 #define XE_BINDING_FLOAT_VS 1

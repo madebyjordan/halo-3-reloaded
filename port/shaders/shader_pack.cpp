@@ -242,7 +242,8 @@ bool validate_v3(s_shader_pack *pack, uint32_t version)
         pack->point_gs_module = h4->point_gs_module;
         pack->root_signature_module = h4->root_signature_module;
     }
-    if (!abi6 && h->abi_version != XE_ABI_VERSION)
+    if (!abi6 && h->abi_version != XE_ABI_VERSION &&
+        (version != SHADER_PACK_VERSION_XENOS || h->abi_version != XE_ABI_VERSION_VIEWS))
         return fail(version == SHADER_PACK_VERSION_XENOS_DXIL
                         ? "shader pack: translated for another Xenos ABI version (rebuild it: shaderpack --dxil)"
                         : "shader pack: translated for another Xenos SPIR-V ABI version (rebuild it: shaderpack --xenos)");

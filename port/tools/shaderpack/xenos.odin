@@ -111,6 +111,9 @@ xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
 	n := len(mc.shaders)
 	if n == 0 {fail("no retail shaders in the given maps")}
 	abi6 := opts.xenos_abi == xenos.ABI_VERSION_BINDLESS
+	// ABI 7 targets Vulkan 1.2: SPIR-V 1.5 for every module, the helpers included
+	spirv_version: u32 = opts.xenos_abi == xenos.ABI_VERSION_VIEWS ? xenos.SPIRV_VERSION_1_5 : xenos.SPIRV_VERSION_1_6
+	target_env := opts.xenos_abi == xenos.ABI_VERSION_VIEWS ? "--target-env=vulkan1.2" : "--target-env=vulkan1.3"
 	t0 := time.tick_now()
 	pool := Xenos_Pool{set = mc, results = make([]Xenos_Result, n), last_pct = 14}
 	threads: [dynamic]^thread.Thread
@@ -166,9 +169,9 @@ xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
 		raw_total += len(r.words) * 4
 	}
 	tess_vs_meta: xenos.Module_Meta
-	tess_vs_words := xenos.helper_tess_vs(meta = abi6 ? &tess_vs_meta : nil)
+	tess_vs_words := xenos.helper_tess_vs(meta = abi6 ? &tess_vs_meta : nil, version = spirv_version)
 	tess_vs := add_module(&modules, &by_hash, tess_vs_words, tess_vs_meta)
-	tess_tcs := add_module(&modules, &by_hash, xenos.helper_tess_tcs())
+	tess_tcs := add_module(&modules, &by_hash, xenos.helper_tess_tcs(version = spirv_version))
 	// rectangle-list geometry shaders, one per distinct vertex shader output set (sorted)
 	rect_masks: [dynamic]u32
 	for &r in pool.results {
@@ -179,10 +182,11 @@ xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
 	rect_table: [dynamic]u8
 	for mask in rect_masks {
 		put32(&rect_table, mask)
-		put32(&rect_table, u32(add_module(&modules, &by_hash, xenos.helper_rect_gs(mask))))
+		put32(&rect_table, u32(add_module(&modules, &by_hash, xenos.helper_rect_gs(mask, version = spirv_version))))
 	}
 
-	// optimize unique SPIR-V modules offline with spirv-opt --target-env=vulkan1.3 -O (preserving SpecId 0 and module indices)
+	// optimize unique SPIR-V modules offline with spirv-opt --target-env=vulkan1.3 -O (vulkan1.2 for ABI 7; preserving
+	// SpecId 0 and module indices)
 	did_opt := false
 	if !opts.xenos_no_opt {
 		spirv_opt := ""
@@ -217,6 +221,7 @@ xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
 				modules:  []Module,
 				dir:      string,
 				tool:     string,
+				target_env: string,
 				next:     int,
 				done:     int,
 				last_pct: int,
@@ -238,7 +243,7 @@ xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
 						free_all(context.temp_allocator)
 						continue
 					}
-					cmd := [?]string{pool.tool, "--target-env=vulkan1.3", "-O", in_path, "-o", out_path}
+					cmd := [?]string{pool.tool, pool.target_env, "-O", in_path, "-o", out_path}
 					exited, code, serr := dxil_spawn(cmd[:])
 					_ = os.remove(in_path)
 					if !exited || code != 0 || serr != "" {
@@ -275,7 +280,7 @@ xenos_build :: proc(mc: ^Microcode_Set, maps: int) {
 				}
 			}
 			t_opt := time.tick_now()
-			opool := Opt_Pool{modules = modules[:], dir = opt_dir, tool = spirv_opt, last_pct = 59}
+			opool := Opt_Pool{modules = modules[:], dir = opt_dir, tool = spirv_opt, target_env = target_env, last_pct = 59}
 			othreads: [dynamic]^thread.Thread
 			for _ in 0 ..< max(opts.jobs, 1) {append(&othreads, thread.create_and_start_with_poly_data(&opool, opt_worker))}
 			for th in othreads {thread.join(th); thread.destroy(th)}

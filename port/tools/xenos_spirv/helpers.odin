@@ -29,9 +29,11 @@ helper_system_block :: proc(b: ^Builder) -> u32 {
 	return sys
 }
 
-helper_tess_vs :: proc(allocator := context.allocator, meta: ^Module_Meta = nil) -> []u32 {
+// version: the pack's SPIR-V version (SPIRV_VERSION_1_5 for ABI 7), as the translated modules it is linked with
+helper_tess_vs :: proc(allocator := context.allocator, meta: ^Module_Meta = nil, version: u32 = SPIRV_VERSION_1_6) -> []u32 {
 	b: Builder
 	builder_init(&b, allocator)
+	b.version = version
 	capability(&b, 1)
 	emit(&b.memory_model, .MemoryModel, 0, 1)
 	sys := helper_system_block(&b)
@@ -76,9 +78,10 @@ helper_tess_vs :: proc(allocator := context.allocator, meta: ^Module_Meta = nil)
 	return words
 }
 
-helper_tess_tcs :: proc(allocator := context.allocator) -> []u32 {
+helper_tess_tcs :: proc(allocator := context.allocator, version: u32 = SPIRV_VERSION_1_6) -> []u32 {
 	b: Builder
 	builder_init(&b, allocator)
+	b.version = version
 	capability(&b, 1)
 	capability(&b, 3) // Tessellation
 	emit(&b.memory_model, .MemoryModel, 0, 1)
@@ -125,9 +128,10 @@ helper_tess_tcs :: proc(allocator := context.allocator) -> []u32 {
 // geometry shader (spirv_builtin_geometry_shader.cc, 3-Clause BSD): the longest edge picks the strip order (12: 0123,
 // 20: 1203, 01: 2013) and the fourth vertex is v1 - v0 + v2 for the position, the clip distances and every
 // interpolator. One module per set of vertex shader outputs (`locations`, the translated VS's interface mask).
-helper_rect_gs :: proc(locations: u32, allocator := context.allocator) -> []u32 {
+helper_rect_gs :: proc(locations: u32, allocator := context.allocator, version: u32 = SPIRV_VERSION_1_6) -> []u32 {
 	b: Builder
 	builder_init(&b, allocator)
+	b.version = version
 	capability(&b, 1)
 	capability(&b, 2) // Geometry
 	capability(&b, 32) // ClipDistance

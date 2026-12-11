@@ -27,6 +27,14 @@ package xenos
 // No set 2: vertex streams and memexport destinations are reached by buffer device address (Vulkan 1.3 core).
 // No push constants. Specialization constants: none required.
 //
+// ABI 7 (ABI_VERSION_VIEWS) is ABI 5 for devices without bufferDeviceAddress (Vulkan 1.2, GCN1): the same sets 0 and 1,
+// SPIR-V 1.5, and the memory of the D3D12 section below as storage buffers instead of device addresses:
+// set 2 — guest memory (STORAGE_BUFFER, whole buffers, raw dwords; xenos_spirv_abi.h XE_SET_MEMORY):
+//   binding 0  XeWords streams[16]  NonWritable: XeVertexFetch.stream[s] reads streams[s] (stream.x = the byte offset of
+//                                   vertex 0 in it, y unused; z / w as above)
+//   binding 1  XeWords exports[4]   XeSystem.memexport entry e writes exports[e] at byte offset entry.z + dwords * 4
+// Both arrays are indexed by a dynamically uniform value (shaderStorageBufferArrayDynamicIndexing).
+//
 // Interface locations (VS outputs / PS inputs) come from the container semantics, not from o# / r# numbers, so any
 // VS links with any PS without the D3D runtime's export patching:
 //   TEXCOORD0-15 -> 0-15, COLOR0-3 -> 16-19, POSITION n -> 20 + n%4, NORMAL n -> 24 + n%2, TANGENT -> 26,
@@ -137,9 +145,17 @@ VF_MODE_SHIFT :: 4 // the mode at bits 4-5 of unpack.z
 // declaration swizzles in XeVertexFetch element flags, adaptive tessellation helpers; 3: memexport ranges; 4: GPUSIGN_GAMMA
 // fetches degammaed in the shader (the device keeps the raw codes in the image); 5: the device derives the degamma
 // component mask and exp_adjust scale of each fetch constant (XeFetch.derived) and the layout of each vertex element
-// (XeVertexFetch.unpack / .denominator).
+// (XeVertexFetch.unpack / .denominator); 7: version 5 with set 2's storage buffers for devices without device addresses.
 ABI_VERSION :: 5
 ABI_VERSION_BINDLESS :: 6
+ABI_VERSION_VIEWS :: 7
+
+// ABI 7's set 2 (see the top)
+SET_MEMORY :: 2
+BINDING_STREAMS :: 0
+BINDING_EXPORTS :: 1
+MEMORY_STREAMS :: 16
+MEMORY_EXPORTS :: 4
 
 // ABI 6 keeps the XeSystem, XeBoolLoop, XeFetch and XeVertexFetch UBOs. Each float bank
 // is a table of 64 packed u16 chunk IDs, and each descriptor table is a list of u32 slots.

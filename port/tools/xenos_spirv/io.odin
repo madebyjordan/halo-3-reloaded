@@ -294,15 +294,27 @@ emit_vfetch :: proc(t: ^T, in_: ^Instr) {
 	byte_addr := op1(b, .IAdd, t.t_i, op1(b, .IMul, t.t_i, idx, bitcast(b, t.t_i, stride)), bitcast(b, t.t_i, offset))
 	nonneg := op1(b, .SGreaterThanEqual, t.t_b, idx, const_i32(b, 0))
 	ba := bitcast(b, t.t_u, byte_addr)
-	ptr := bitcast(b, t.t_words_ptr, op1(b, .CompositeConstruct, b.t_uvec[2], extract(b, t.t_u, st, 0), extract(b, t.t_u, st, 1)))
+	// ABI 7: stream.x is the byte offset of vertex 0 in set 2's streams[stream] (a multiple of 4)
+	ptr, first_word: u32
+	if t.views {
+		first_word = op1(b, .ShiftRightLogical, t.t_u, extract(b, t.t_u, st, 0), const_u32(b, 2))
+	} else {
+		ptr = bitcast(b, t.t_words_ptr, op1(b, .CompositeConstruct, b.t_uvec[2], extract(b, t.t_u, st, 0), extract(b, t.t_u, st, 1)))
+	}
 	words: [4]u32
 	for j in u32(0) ..< 4 {
 		end_ := op1(b, .IAdd, t.t_u, ba, const_u32(b, 4 * (j + 1)))
 		ok := op1(b, .LogicalAnd, t.t_b, nonneg, op1(b, .ULessThanEqual, t.t_b, end_, size))
 		wi := op1(b, .IAdd, t.t_u, op1(b, .ShiftRightLogical, t.t_u, ba, const_u32(b, 2)), const_u32(b, j))
 		wi = select(b, t.t_u, ok, wi, const_u32(b, 0))
-		p := access(b, t.t_word_ptr, ptr, const_u32(b, 0), wi)
-		w := op1(b, .Load, t.t_u, p, 2, 4) // Aligned 4
+		w: u32
+		if t.views {
+			p := access(b, t.t_sb_word, t.v_streams, stream, const_u32(b, 0), op1(b, .IAdd, t.t_u, first_word, wi))
+			w = load(b, t.t_u, p)
+		} else {
+			p := access(b, t.t_word_ptr, ptr, const_u32(b, 0), wi)
+			w = op1(b, .Load, t.t_u, p, 2, 4) // Aligned 4
+		}
 		words[j] = select(b, t.t_u, ok, w, const_u32(b, 0))
 	}
 	wv := op1(b, .CompositeConstruct, uv4, words[0], words[1], words[2], words[3])
@@ -952,6 +964,7 @@ memexport_store_fn :: proc(t: ^T) -> u32 {
 	found := const_bool(b, false)
 	size, skip := z, z
 	alo, ahi := z, z
+	entry := z // ABI 7: the matched entry, set 2's exports[entry]
 	for e_ in u32(0) ..< 4 {
 		if t.abi6 {t.meta.module_meta.system_rows |= 1 << (sys_row(.Memexport) + e_)}
 		e := load(b, uv4, access(b, type_ptr(b, .Uniform, uv4), t.u_sys, const_u32(b, u32(Sys.Memexport)), const_u32(b, e_)))
@@ -961,6 +974,7 @@ memexport_store_fn :: proc(t: ^T) -> u32 {
 		skip = select(b, t.t_u, m, d, skip)
 		alo = select(b, t.t_u, m, ex(b, e, 2), alo)
 		ahi = select(b, t.t_u, m, ex(b, e, 3), ahi)
+		if t.views {entry = select(b, t.t_u, m, const_u32(b, e_), entry)}
 		found = op1(b, .LogicalOr, t.t_b, found, m)
 	}
 	format := op1(b, .BitFieldUExtract, t.t_u, fw, const_u32(b, 8), const_u32(b, 6))
@@ -1010,14 +1024,29 @@ memexport_store_fn :: proc(t: ^T) -> u32 {
 	is128 := op1(b, .IEqual, t.t_b, endian, const_u32(b, 5))
 	words = select(b, uv4, op1(b, .CompositeConstruct, b.t_bvec[4], is64, is64, is64, is64), pair, words)
 	words = select(b, uv4, op1(b, .CompositeConstruct, b.t_bvec[4], is128, is128, is128, is128), rev, words)
-	ptr := bitcast(b, t.t_words_ptr, op1(b, .CompositeConstruct, b.t_uvec[2], alo, ahi))
-	for j in u32(0) ..< 4 {
-		if j > 0 {
-			jf := if_begin(b, op1(b, .ULessThan, t.t_b, const_u32(b, j), elem))
-			op0(b, .Store, access(b, t.t_word_ptr, ptr, const_u32(b, 0), op1(b, .IAdd, t.t_u, off, const_u32(b, j))), ex(b, words, j), 2, 4)
-			if_end(b, jf)
-		} else {
-			op0(b, .Store, access(b, t.t_word_ptr, ptr, const_u32(b, 0), off), ex(b, words, 0), 2, 4)
+	if t.views {
+		// ABI 7: alo is the byte offset of the entry's range in exports[entry] (a multiple of 4)
+		first := op1(b, .IAdd, t.t_u, op1(b, .ShiftRightLogical, t.t_u, alo, const_u32(b, 2)), off)
+		for j in u32(0) ..< 4 {
+			word := access(b, t.t_sb_word, t.v_exports, entry, const_u32(b, 0), op1(b, .IAdd, t.t_u, first, const_u32(b, j)))
+			if j > 0 {
+				jf := if_begin(b, op1(b, .ULessThan, t.t_b, const_u32(b, j), elem))
+				store(b, word, ex(b, words, j))
+				if_end(b, jf)
+			} else {
+				store(b, word, ex(b, words, 0))
+			}
+		}
+	} else {
+		ptr := bitcast(b, t.t_words_ptr, op1(b, .CompositeConstruct, b.t_uvec[2], alo, ahi))
+		for j in u32(0) ..< 4 {
+			if j > 0 {
+				jf := if_begin(b, op1(b, .ULessThan, t.t_b, const_u32(b, j), elem))
+				op0(b, .Store, access(b, t.t_word_ptr, ptr, const_u32(b, 0), op1(b, .IAdd, t.t_u, off, const_u32(b, j))), ex(b, words, j), 2, 4)
+				if_end(b, jf)
+			} else {
+				op0(b, .Store, access(b, t.t_word_ptr, ptr, const_u32(b, 0), off), ex(b, words, 0), 2, 4)
+			}
 		}
 	}
 	if_end(b, g)
