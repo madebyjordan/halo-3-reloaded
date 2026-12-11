@@ -32,7 +32,7 @@ Op :: enum u16 {
 // GLSL.std.450
 GLSL :: enum u32 {
 	Trunc = 3, FAbs = 4, Floor = 8, Fract = 10, Sin = 13, Cos = 14, Exp2 = 29, Log2 = 30, Sqrt = 31, InverseSqrt = 32,
-	FMin = 37, FMax = 40, FClamp = 43, FMix = 46, NMin = 79, NMax = 80, NClamp = 81, PackHalf2x16 = 58, UnpackHalf2x16 = 62,
+	FMin = 37, FMax = 40, UMax = 41, FClamp = 43, FMix = 46, NMin = 79, NMax = 80, NClamp = 81, PackHalf2x16 = 58, UnpackHalf2x16 = 62,
 	Ldexp = 53, Length = 66, Normalize = 69,
 }
 

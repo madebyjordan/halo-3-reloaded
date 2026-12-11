@@ -301,8 +301,21 @@ emit_vfetch :: proc(t: ^T, in_: ^Instr) {
 	} else {
 		ptr = bitcast(b, t.t_words_ptr, op1(b, .CompositeConstruct, b.t_uvec[2], extract(b, t.t_u, st, 0), extract(b, t.t_u, st, 1)))
 	}
-	words: [4]u32
+	// Only the words the element's format reads are loaded: 1 + the highest word index of a component it has (0 for
+	// no element). The count is the same for the whole draw, so the branches below are uniform.
+	un := element(t, 2, uv4, k)
+	layout := extract(b, t.t_u, un, 0)
+	widths := extract(b, t.t_u, un, 1)
+	nw := const_u32(b, 0)
+	for c in u32(0) ..< 4 {
+		has_c := op1(b, .INotEqual, t.t_b, op1(b, .BitFieldUExtract, t.t_u, widths, const_u32(b, 8 * c), const_u32(b, 8)), const_u32(b, 0))
+		need := op1(b, .IAdd, t.t_u, op1(b, .BitFieldUExtract, t.t_u, layout, const_u32(b, 8 * c + 5), const_u32(b, 3)), const_u32(b, 1))
+		nw = ext(b, t.t_u, .UMax, nw, select(b, t.t_u, has_c, need, const_u32(b, 0)))
+	}
+	words := local_var(b, uv4)
+	store(b, words, const_usplat(b, 4, 0))
 	for j in u32(0) ..< 4 {
+		f_j := if_begin(b, op1(b, .UGreaterThan, t.t_b, nw, const_u32(b, j)))
 		end_ := op1(b, .IAdd, t.t_u, ba, const_u32(b, 4 * (j + 1)))
 		ok := op1(b, .LogicalAnd, t.t_b, nonneg, op1(b, .ULessThanEqual, t.t_b, end_, size))
 		wi := op1(b, .IAdd, t.t_u, op1(b, .ShiftRightLogical, t.t_u, ba, const_u32(b, 2)), const_u32(b, j))
@@ -315,11 +328,11 @@ emit_vfetch :: proc(t: ^T, in_: ^Instr) {
 			p := access(b, t.t_word_ptr, ptr, const_u32(b, 0), wi)
 			w = op1(b, .Load, t.t_u, p, 2, 4) // Aligned 4
 		}
-		words[j] = select(b, t.t_u, ok, w, const_u32(b, 0))
+		store(b, access(b, type_ptr(b, .Function, t.t_u), words, const_u32(b, j)), select(b, t.t_u, ok, w, const_u32(b, 0)))
+		if_end(b, f_j)
 	}
-	wv := op1(b, .CompositeConstruct, uv4, words[0], words[1], words[2], words[3])
-	wv = endian_swap(t, 4, wv, endian)
-	val := call(b, t.t_v4, vfetch_decode_fn(t), wv, element(t, 2, uv4, k), element(t, 3, t.t_v4, k))
+	wv := vfetch_endian(t, load(b, uv4, words), endian)
+	val := call(b, t.t_v4, vfetch_decode_fn(t), wv, un, element(t, 3, t.t_v4, k))
 	val = vfetch_declaration_swizzle(t, val, flags)
 	store_fetch_result(t, f.dst_reg, f.dst_rel, f.dst_swz, val)
 }
@@ -331,16 +344,42 @@ emit_vfetch :: proc(t: ^T, in_: ^Instr) {
 vfetch_declaration_swizzle :: proc(t: ^T, val: u32, flags: u32) -> u32 {
 	b := &t.b
 	has := op1(b, .INotEqual, t.t_b, op1(b, .BitwiseAnd, t.t_u, flags, const_u32(b, VF_HAS_SWIZZLE)), const_u32(b, 0))
+	out := local_var(b, t.t_v4)
+	store(b, out, val)
+	f := if_begin(b, has) // uniform: the flags are per draw
 	comps: [4]u32
 	for k in u32(0) ..< 4 {
 		s := op1(b, .BitFieldUExtract, t.t_u, flags, const_u32(b, VF_SWIZZLE_SHIFT + 3 * k), const_u32(b, 3))
 		// 0-3: that component, 5: one, 4 / 6 / 7: zero
 		picked := op1(b, .VectorExtractDynamic, t.t_f, val, op1(b, .BitwiseAnd, t.t_u, s, const_u32(b, 3)))
 		constant := select(b, t.t_f, op1(b, .IEqual, t.t_b, s, const_u32(b, 5)), const_f32(b, 1), const_f32(b, 0))
-		c := select(b, t.t_f, op1(b, .ULessThan, t.t_b, s, const_u32(b, 4)), picked, constant)
-		comps[k] = select(b, t.t_f, has, c, extract(b, t.t_f, val, k))
+		comps[k] = select(b, t.t_f, op1(b, .ULessThan, t.t_b, s, const_u32(b, 4)), picked, constant)
 	}
-	return op1(b, .CompositeConstruct, t.t_v4, comps[0], comps[1], comps[2], comps[3])
+	store(b, out, op1(b, .CompositeConstruct, t.t_v4, comps[0], comps[1], comps[2], comps[3]))
+	if_end(b, f)
+	return load(b, t.t_v4, out)
+}
+
+// The stream's endian swap (0 none, 1 8in16, 2 8in32, 3 16in32) under uniform branches, so a draw runs only the swap
+// it has: 8in16 and 8in32 swap the bytes of each 16-bit half, 8in32 and 16in32 then swap the halves.
+@(private)
+vfetch_endian :: proc(t: ^T, w: u32, e: u32) -> u32 {
+	b := &t.b
+	uv4 := b.t_uvec[4]
+	v := local_var(b, uv4)
+	store(b, v, w)
+	bytes := op1(b, .INotEqual, t.t_b, op1(b, .BitwiseAnd, t.t_u, op1(b, .IAdd, t.t_u, e, const_u32(b, 1)), const_u32(b, 2)), const_u32(b, 0))
+	f := if_begin(b, bytes)
+	x := load(b, uv4, v)
+	lo := op1(b, .ShiftLeftLogical, uv4, op1(b, .BitwiseAnd, uv4, x, const_usplat(b, 4, 0x00ff00ff)), const_usplat(b, 4, 8))
+	hi := op1(b, .BitwiseAnd, uv4, op1(b, .ShiftRightLogical, uv4, x, const_usplat(b, 4, 8)), const_usplat(b, 4, 0x00ff00ff))
+	store(b, v, op1(b, .BitwiseOr, uv4, lo, hi))
+	if_end(b, f)
+	f = if_begin(b, op1(b, .UGreaterThanEqual, t.t_b, e, const_u32(b, 2)))
+	x = load(b, uv4, v)
+	store(b, v, op1(b, .BitwiseOr, uv4, op1(b, .ShiftLeftLogical, uv4, x, const_usplat(b, 4, 16)), op1(b, .ShiftRightLogical, uv4, x, const_usplat(b, 4, 16))))
+	if_end(b, f)
+	return load(b, uv4, v)
 }
 
 // vec4 xe_vfetch_decode(uvec4 words, uvec4 unpack, vec4 denominator): one helper per module, every vfetch calls it.
@@ -355,21 +394,23 @@ vfetch_decode_fn :: proc(t: ^T) -> u32 {
 	uv4, iv4, v4, bv4 := b.t_uvec[4], b.t_ivec[4], t.t_v4, b.t_bvec[4]
 	h := helper_begin(b, v4, {uv4, uv4, v4})
 	wv, un, den := h.params[0], h.params[1], h.params[2]
-	z := const_u32(b, 0)
+	// The mode and flags are the same for the whole draw: each takes a uniform branch, so a draw runs only its own
+	// format's decode instead of every decode and a select.
+	res := helper_var(b, v4)
+	xv := helper_var(b, v4)
+	store(b, res, const_splat(b, 4, 0)) // VF_MODE_ZERO
 	layout := extract(b, t.t_u, un, 0)
 	widths := extract(b, t.t_u, un, 1)
 	mode_flags := extract(b, t.t_u, un, 2)
-	raw, sx, width: [4]u32
+	raw, bit, word, width: [4]u32
 	for c in u32(0) ..< 4 {
 		at := op1(b, .BitFieldUExtract, t.t_u, layout, const_u32(b, 8 * c), const_u32(b, 8))
-		bit := op1(b, .BitwiseAnd, t.t_u, at, const_u32(b, 31))
-		word := op1(b, .VectorExtractDynamic, t.t_u, wv, op1(b, .ShiftRightLogical, t.t_u, at, const_u32(b, 5)))
+		bit[c] = op1(b, .BitwiseAnd, t.t_u, at, const_u32(b, 31))
+		word[c] = op1(b, .VectorExtractDynamic, t.t_u, wv, op1(b, .ShiftRightLogical, t.t_u, at, const_u32(b, 5)))
 		width[c] = op1(b, .BitFieldUExtract, t.t_u, widths, const_u32(b, 8 * c), const_u32(b, 8))
-		raw[c] = op1(b, .BitFieldUExtract, t.t_u, word, bit, width[c])
-		sx[c] = op1(b, .BitFieldSExtract, t.t_i, bitcast(b, t.t_i, word), bit, width[c])
+		raw[c] = op1(b, .BitFieldUExtract, t.t_u, word[c], bit[c], width[c])
 	}
 	rawv := op1(b, .CompositeConstruct, uv4, raw[0], raw[1], raw[2], raw[3])
-	sxv := op1(b, .CompositeConstruct, iv4, sx[0], sx[1], sx[2], sx[3])
 	flag :: proc(b: ^Builder, w: u32, bit: u32) -> u32 {
 		return op1(b, .INotEqual, b.t_bool, op1(b, .BitwiseAnd, b.t_uint, w, const_u32(b, bit)), const_u32(b, 0))
 	}
@@ -377,28 +418,42 @@ vfetch_decode_fn :: proc(t: ^T) -> u32 {
 	integer := flag(b, mode_flags, VF_INTEGER)
 	no_zero := flag(b, mode_flags, VF_NO_ZERO)
 	mode := op1(b, .BitFieldUExtract, t.t_u, mode_flags, const_u32(b, VF_MODE_SHIFT), const_u32(b, 2))
-	sv :: proc(t: ^T, c, x, y: u32) -> u32 {
-		cv := op1(&t.b, .CompositeConstruct, t.b.t_bvec[4], c, c, c, c)
-		return select(&t.b, t.t_v4, cv, x, y)
-	}
-	one4 := const_splat(b, 4, 1)
-	// fixed point
-	x := sv(t, signed, op1(b, .ConvertSToF, v4, sxv), op1(b, .ConvertUToF, v4, rawv))
-	xn := sv(t, no_zero, arith(b, .FAdd, v4, arith(b, .FMul, v4, x, const_splat(b, 4, 2)), one4), x)
-	q := arith(b, .FDiv, v4, xn, den)
-	clamped := op1(b, .LogicalAnd, t.t_b, signed, op1(b, .LogicalNot, t.t_b, no_zero))
-	q = sv(t, clamped, ext(b, v4, .FMax, q, const_splat(b, 4, -1)), q)
-	fixed := sv(t, integer, x, q)
-	has := op1(b, .INotEqual, bv4, op1(b, .CompositeConstruct, uv4, width[0], width[1], width[2], width[3]), const_usplat(b, 4, 0))
-	fixed = select(b, v4, has, fixed, const_splat(b, 4, 0))
-	// floats
-	half: [4]u32
-	for c in 0 ..< 4 {half[c] = extract(b, t.t_f, ext(b, b.t_vec[2], .UnpackHalf2x16, raw[c]), 0)}
-	halves := op1(b, .CompositeConstruct, v4, half[0], half[1], half[2], half[3])
 	is :: proc(b: ^Builder, mode: u32, m: u32) -> u32 {return op1(b, .IEqual, b.t_bool, mode, const_u32(b, m))}
-	val := sv(t, is(b, mode, VF_MODE_HALF), halves, sv(t, is(b, mode, VF_MODE_FLOAT), bitcast(b, v4, rawv), fixed))
-	_ = z
-	val = arith(b, .VectorTimesScalar, v4, val, bitcast(b, t.t_f, extract(b, t.t_u, un, 3)))
+	f_half := if_else_begin(b, is(b, mode, VF_MODE_HALF))
+	{
+		half: [4]u32
+		for c in 0 ..< 4 {half[c] = extract(b, t.t_f, ext(b, b.t_vec[2], .UnpackHalf2x16, raw[c]), 0)}
+		store(b, res, op1(b, .CompositeConstruct, v4, half[0], half[1], half[2], half[3]))
+	}
+	if_else_middle(b, f_half)
+	f_float := if_else_begin(b, is(b, mode, VF_MODE_FLOAT))
+	store(b, res, bitcast(b, v4, rawv))
+	if_else_middle(b, f_float)
+	f_fixed := if_begin(b, is(b, mode, VF_MODE_PACKED))
+	{
+		// fixed point
+		f_signed := if_else_begin(b, signed)
+		sx: [4]u32
+		for c in 0 ..< 4 {sx[c] = op1(b, .BitFieldSExtract, t.t_i, bitcast(b, t.t_i, word[c]), bit[c], width[c])}
+		store(b, xv, op1(b, .ConvertSToF, v4, op1(b, .CompositeConstruct, iv4, sx[0], sx[1], sx[2], sx[3])))
+		if_else_middle(b, f_signed)
+		store(b, xv, op1(b, .ConvertUToF, v4, rawv))
+		if_else_end(b, f_signed)
+		f_no_zero := if_begin(b, no_zero)
+		store(b, xv, arith(b, .FAdd, v4, arith(b, .FMul, v4, load(b, v4, xv), const_splat(b, 4, 2)), const_splat(b, 4, 1)))
+		if_end(b, f_no_zero)
+		f_norm := if_begin(b, op1(b, .LogicalNot, t.t_b, integer))
+		q := arith(b, .FDiv, v4, load(b, v4, xv), den)
+		clamped := op1(b, .LogicalAnd, t.t_b, signed, op1(b, .LogicalNot, t.t_b, no_zero))
+		store(b, xv, select(b, v4, op1(b, .CompositeConstruct, bv4, clamped, clamped, clamped, clamped), ext(b, v4, .FMax, q, const_splat(b, 4, -1)), q))
+		if_end(b, f_norm)
+		has := op1(b, .INotEqual, bv4, op1(b, .CompositeConstruct, uv4, width[0], width[1], width[2], width[3]), const_usplat(b, 4, 0))
+		store(b, res, select(b, v4, has, load(b, v4, xv), const_splat(b, 4, 0)))
+	}
+	if_end(b, f_fixed)
+	if_else_end(b, f_float)
+	if_else_end(b, f_half)
+	val := arith(b, .VectorTimesScalar, v4, load(b, v4, res), bitcast(b, t.t_f, extract(b, t.t_u, un, 3)))
 	op0(b, .ReturnValue, val)
 	b.block_open = false
 	helper_end(b, &h)
