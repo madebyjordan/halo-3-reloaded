@@ -434,6 +434,10 @@ struct s_vulkan_backend {
     uint32_t memory_budget;                       /* VK_EXT_memory_budget enabled (vram_over_budget) */
     uint32_t vram_budget_percent;                 /* HALO3_VULKAN_VRAM_BUDGET: share of the budget VRAM takes (0 off) */
     uint32_t vram_budget_logged;                  /* nonzero once the budget sent an allocation to system memory */
+    uint32_t descriptor_pool_failed_serial;       /* the frame_serial a vkCreateDescriptorPool failed in: no more tries
+                                                     in that recording */
+    uint32_t descriptor_pool_failures;            /* failures since the last log line */
+    uint32_t submit_failures;                     /* consecutive failed frame submissions */
     struct s_vulkan_image_pass image_passes[k_vulkan_image_pass_count]; /* the backend's own compute passes */
 #ifdef HALO3_64BIT
     struct s_vulkan_buffer *depth_gather_buffer;

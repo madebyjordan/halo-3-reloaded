@@ -1252,10 +1252,18 @@ static void render_passes_destroy(s_vulkan_backend *backend)
 
 // ---- descriptor pools ----
 
+static void buffer_pool_destroy_oldest(s_vulkan_backend *backend);
+
 static VkDescriptorPool create_descriptor_pool(s_vulkan_backend *backend, bool freeable, bool textures = false)
 {
-    // Sized for a frame of D3D9-style draws: mostly sampled images, samplers and constant buffers.
-    static const VkDescriptorPoolSize sizes[] = {
+    // Sized for a frame of D3D9-style draws: mostly sampled images, samplers and constant buffers. Every pool takes
+    // driver memory (on AMD in the CPU-visible window of VRAM), so a vkCreateDescriptorPool that failed is not tried
+    // again in the same recording: each draw tried and failed again, thousands of times a frame.
+    if (backend->recording && backend->descriptor_pool_failed_serial == backend->frame_serial) {
+        backend->descriptor_pool_failures++;
+        return VK_NULL_HANDLE;
+    }
+    VkDescriptorPoolSize sizes[] = {
         { VK_DESCRIPTOR_TYPE_SAMPLER, 2048 },
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 256 },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 4096 },
@@ -1263,9 +1271,13 @@ static VkDescriptorPool create_descriptor_pool(s_vulkan_backend *backend, bool f
         { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 256 },
         { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 256 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4096 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 }, // ABI 7: 20 a set (vulkan_cmd_bind_xenos_memory)
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 256 },
     };
+    if (backend->memory_views) // ABI 7: 20 storage buffers a set (vulkan_cmd_bind_xenos_memory)
+        for (VkDescriptorPoolSize &size : sizes)
+            if (size.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
+                size.descriptorCount = 4096;
     // vulkan_descriptor_set_allocate_textures: sets of the universal Xenos texture layout (xenos_spirv_abi.h set 1:
     // 128 sampled images, 192 samplers), VULKAN_TEXTURE_SETS_PER_POOL a pool
     static const VkDescriptorPoolSize texture_sizes[] = {
@@ -1280,8 +1292,22 @@ static VkDescriptorPool create_descriptor_pool(s_vulkan_backend *backend, bool f
     create.pPoolSizes = textures ? texture_sizes : sizes;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkResult result = backend->vk.vkCreateDescriptorPool(backend->device, &create, 0, &pool);
-    if (result != VK_SUCCESS)
-        vulkan_log(backend, "vulkan: vkCreateDescriptorPool failed: %s", vulkan_result_string(result));
+    if (result != VK_SUCCESS) {
+        // a failure may be memory the driver gets back: the pooled buffers go first, the next frame tries again
+        while (backend->buffer_pool_count != 0)
+            buffer_pool_destroy_oldest(backend);
+        result = backend->vk.vkCreateDescriptorPool(backend->device, &create, 0, &pool);
+    }
+    if (result != VK_SUCCESS) {
+        if (backend->recording)
+            backend->descriptor_pool_failed_serial = backend->frame_serial;
+        if (backend->descriptor_pool_failures == 0 || backend->descriptor_pool_failures >= 1000u)
+            vulkan_log(backend, "vulkan: vkCreateDescriptorPool failed: %s (%u later requests skipped since the last "
+                       "report)", vulkan_result_string(result), backend->descriptor_pool_failures);
+        if (backend->descriptor_pool_failures >= 1000u)
+            backend->descriptor_pool_failures = 0;
+        backend->descriptor_pool_failures++;
+    }
     return pool;
 }
 
@@ -1728,6 +1754,41 @@ static VkResult queue_submit(s_vulkan_backend *backend, VkCommandBuffer command_
     return backend->vk.vkQueueSubmit(backend->queue, 1, &submit, fence);
 }
 
+static VkCommandBuffer immediate_begin(s_vulkan_backend *backend, const char *caller);
+
+// A frame whose commands could not be submitted still hands its swapchain image on: a small batch on the immediate
+// command buffer waits for the image, moves it to PRESENT_SRC (its contents are dropped: the frame was) and signals the
+// present semaphore and the slot's fence, as the frame would have.
+static VkResult submit_dropped_frame(s_vulkan_backend *backend, uint32_t image, VkSemaphore wait, VkSemaphore signal,
+                                     VkFence fence)
+{
+    VkCommandBuffer command_buffer = immediate_begin(backend, "submit_dropped_frame");
+    cmd_image_barrier(backend, command_buffer, backend->swapchain_images[image], VK_IMAGE_ASPECT_COLOR_BIT,
+                      VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                      VK_ACCESS_2_NONE, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE);
+    VkResult result = backend->vk.vkEndCommandBuffer(command_buffer);
+    if (result == VK_SUCCESS)
+        result = queue_submit(backend, command_buffer, wait, signal, fence);
+    if (result == VK_SUCCESS) {
+        backend->swapchain_layouts[image] = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        // the immediate command buffer is reset by its next use: wait for this one first
+        result = backend->vk.vkWaitForFences(backend->device, 1, &fence, VK_TRUE, ~0ull);
+    }
+    return result;
+}
+
+// Gives the driver back what the backend holds but nothing uses: the pooled buffers and the recycled texture
+// descriptor pools (after a submission or allocation failed for memory).
+static void release_spare_memory(s_vulkan_backend *backend)
+{
+    while (backend->buffer_pool_count != 0)
+        buffer_pool_destroy_oldest(backend);
+    s_vulkan_descriptor_pools &free_pools = backend->free_texture_pools;
+    for (uint32_t i = 0; i < free_pools.count; i++)
+        backend->vk.vkDestroyDescriptorPool(backend->device, free_pools.pools[i], 0);
+    free_pools.count = 0;
+}
+
 static VkCommandBuffer immediate_begin(s_vulkan_backend *backend, const char *caller)
 {
     backend->vk.vkResetCommandPool(backend->device, backend->immediate_pool, 0);
@@ -1976,14 +2037,30 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
         const uint32_t rebar_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         uint64_t bar_heap = 0;
+        uint32_t bar_heap_index = VK_MAX_MEMORY_HEAPS;
         for (uint32_t i = 0; i < backend->memory_properties.memoryTypeCount; i++) {
             const VkMemoryType &mt = backend->memory_properties.memoryTypes[i];
             if ((mt.propertyFlags & rebar_flags) == rebar_flags &&
                 mt.heapIndex < backend->memory_properties.memoryHeapCount &&
-                backend->memory_properties.memoryHeaps[mt.heapIndex].size > bar_heap)
+                backend->memory_properties.memoryHeaps[mt.heapIndex].size > bar_heap) {
                 bar_heap = backend->memory_properties.memoryHeaps[mt.heapIndex].size;
+                bar_heap_index = mt.heapIndex;
+            }
         }
         backend->rebar_upload = bar_heap >= (1024ull << 20);
+        // What of the BAR window this process may use: the driver's budget (VK_EXT_memory_budget) where reported. The
+        // OS, the compositor and other programs hold part of the window too.
+        uint64_t bar_budget = bar_heap;
+        if (backend->memory_budget && bar_heap_index < VK_MAX_MEMORY_HEAPS) {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
+            budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+            VkPhysicalDeviceMemoryProperties2 query = {};
+            query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+            query.pNext = &budget;
+            backend->vk.vkGetPhysicalDeviceMemoryProperties2(backend->physical_device, &query);
+            if (budget.heapBudget[bar_heap_index] != 0 && budget.heapBudget[bar_heap_index] < bar_budget)
+                bar_budget = budget.heapBudget[bar_heap_index];
+        }
         // The pool of released buffers holds VRAM nothing uses: on a card with 2 GiB or less, a quarter as much.
         uint64_t vram = 0;
         for (uint32_t i = 0; i < backend->memory_properties.memoryHeapCount; i++)
@@ -1991,26 +2068,35 @@ extern "C" VkResult vulkan_backend_create(const s_vulkan_backend_create_info *in
                 backend->memory_properties.memoryHeaps[i].size > vram)
                 vram = backend->memory_properties.memoryHeaps[i].size;
         backend->buffer_pool_limit = vram > (2048ull << 20) ? VULKAN_BUFFER_POOL_BYTES : VULKAN_BUFFER_POOL_BYTES / 4u;
-        // Without ReBAR the shader-read rings (every draw's constants and dynamic vertices) would sit in system memory
-        // and each draw would read them across PCIe: on a GCN1 card (HD 7750, 256 MiB BAR) that made the GPU frame
-        // 70-100 ms. Use the 256 MiB BAR window instead, with rings small enough that all frame slots take at most half
-        // of it (the driver uses the rest); what does not fit falls back to system memory (allocate_memory).
-        // HALO3_VULKAN_UPLOAD_VRAM=0 keeps them in system memory, =1 forces VRAM.
-        if (!backend->rebar_upload && bar_heap >= (128ull << 20)) {
+        // Without ReBAR the CPU-visible window of VRAM is small (256 MiB) and the driver needs it for its own objects:
+        // shader code, descriptor pools, command chunks. Filled by the game, those fail (pipelines with
+        // VK_ERROR_OUT_OF_HOST_MEMORY, vkCreateDescriptorPool with VK_ERROR_UNKNOWN: missing surfaces), and on Windows
+        // every vkQueueSubmit then fails with VK_ERROR_OUT_OF_DEVICE_MEMORY because the submission's memory cannot be
+        // made resident. So the shader-read rings stay in system memory there, as before, except on the Vulkan 1.2 /
+        // ABI 7 path: its GPUs (GCN1 on PCIe 2.0, HD 7750: GPU frames of 70-100 ms reading them across the bus) are the
+        // ones the window pays off on. Even there they take at most a quarter of the budget of the window.
+        // HALO3_VULKAN_UPLOAD_VRAM=0 keeps them in system memory, =1 puts them in the window (sized to it) on any GPU.
+        int upload_vram = -1;
+        environment_integer("HALO3_VULKAN_UPLOAD_VRAM", &upload_vram);
+        const bool small_window_rings = upload_vram > 0 || (upload_vram < 0 && backend->memory_views != 0);
+        if (!backend->rebar_upload && small_window_rings && bar_budget >= (64ull << 20)) {
             uint32_t ring = 32u << 20;
-            while (ring > (8u << 20) && (uint64_t)backend->frame_count * (ring + (1u << 20)) > bar_heap / 2u)
+            while (ring > (4u << 20) && (uint64_t)backend->frame_count * (ring + (1u << 20)) > bar_budget / 4u)
                 ring /= 2u;
             backend->rebar_upload = 1;
             backend->upload_ring_bytes = ring;
         }
-        int upload_vram = 0;
-        if (environment_integer("HALO3_VULKAN_UPLOAD_VRAM", &upload_vram)) {
-            backend->rebar_upload = upload_vram > 0 ? 1u : 0u;
-            if (!backend->rebar_upload)
-                backend->upload_ring_bytes = 0;
+        if (upload_vram == 0) {
+            backend->rebar_upload = 0;
+            backend->upload_ring_bytes = 0;
         }
-        vulkan_log(backend, "vulkan: upload rings in %s (%u MiB BAR heap)%s",
-                   backend->rebar_upload ? "VRAM" : "system memory", (uint32_t)(bar_heap >> 20),
+        // The rings are never copied to VRAM: the CPU writes them while recording the frame and the GPU reads them in
+        // that same submission, so a copy could only run after the CPU's last write and before the GPU's first read,
+        // a serial step in front of every frame (stutter whenever it pushes a frame past vsync). Read in place, the
+        // GPU's PCIe reads overlap its rendering.
+        vulkan_log(backend, "vulkan: upload rings in %s (%u MiB BAR heap, %u MiB budget)%s",
+                   backend->rebar_upload ? "VRAM (mapped)" : "system memory",
+                   (uint32_t)(bar_heap >> 20), (uint32_t)(bar_budget >> 20),
                    backend->upload_ring_bytes != 0 ? ", smaller rings" : "");
     }
     if (result == VK_SUCCESS)
@@ -2235,6 +2321,11 @@ static VkDeviceMemory allocate_memory(s_vulkan_backend *backend, const VkMemoryR
 #endif
                                       uint32_t avoid = 0)
 {
+    // Memory only the GPU touches never takes the CPU-visible window of VRAM when a type outside it fits: without
+    // ReBAR that window is 256 MiB and the driver needs it (find_memory_type_ex still falls back to it).
+    if ((required & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(required & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+        avoid == 0)
+        avoid = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
     uint32_t type = find_memory_type_ex(backend, requirements.memoryTypeBits, required, preferred, avoid);
     if (type == VULKAN_NO_MEMORY_TYPE) {
         vulkan_log(backend, "vulkan: no memory type with flags 0x%x for type bits 0x%x", required,
@@ -2338,8 +2429,8 @@ static VkDeviceMemory allocate_texture_memory(s_vulkan_backend *backend, s_vulka
     const uint32_t sampled_usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (get_requirements && !dedicated.requiresDedicatedAllocation && !dedicated.prefersDedicatedAllocation &&
         image->desc.usage == sampled_usage && requirements.size <= (4u << 20) && requirements.alignment <= 65536u) {
-        const uint32_t type = vulkan_find_memory_type(backend, requirements.memoryTypeBits,
-                                                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        const uint32_t type = find_memory_type_ex(backend, requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         if (type != VULKAN_NO_MEMORY_TYPE) {
             const uint32_t pages = (uint32_t)((requirements.size + 65535u) / 65536u);
             for (s_vulkan_texture_memory *block = backend->texture_memory; block; block = block->next) {
@@ -5315,10 +5406,27 @@ extern "C" VkResult vulkan_frame_end(s_vulkan_backend *backend, uint32_t wait)
     const VkCommandBuffer uploads = upload_end(backend, frame);
     if (result == VK_SUCCESS)
         result = queue_submit(backend, frame.command_buffer, wait_semaphore, signal_semaphore, frame.fence, uploads);
+    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
+        // On Windows a submission fails like this when its memory cannot all be made resident. A failed submission
+        // changes nothing: try once more with the spare memory given back.
+        release_spare_memory(backend);
+        result = queue_submit(backend, frame.command_buffer, wait_semaphore, signal_semaphore, frame.fence, uploads);
+    }
     if (result != VK_SUCCESS) {
-        vulkan_log(backend, "vulkan: frame submission failed: %s", vulkan_result_string(result));
-        if (result == VK_ERROR_DEVICE_LOST)
+        if (backend->submit_failures++ % 300u == 0u)
+            vulkan_log(backend, "vulkan: frame submission failed: %s (%u in a row)", vulkan_result_string(result),
+                       backend->submit_failures);
+        if (result == VK_ERROR_DEVICE_LOST) {
             report_device_loss(backend);
+        } else if (frame.acquired_image != VULKAN_NO_IMAGE &&
+                   submit_dropped_frame(backend, frame.acquired_image, wait_semaphore, signal_semaphore, frame.fence) ==
+                       VK_SUCCESS) {
+            // The frame is dropped, but its swapchain image is presented and its semaphores and fence move on as
+            // after a submitted frame. Left acquired, the image and its signalled semaphore were lost to the
+            // swapchain, and after a few such frames nothing could be acquired or presented again.
+            backend->present_image = frame.acquired_image;
+            return result;
+        }
         // Leave the fence signaled so the slot can be begun again.
         VkFenceCreateInfo create = {};
         create.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -5326,6 +5434,10 @@ extern "C" VkResult vulkan_frame_end(s_vulkan_backend *backend, uint32_t wait)
         vk.vkDestroyFence(backend->device, frame.fence, 0);
         vk.vkCreateFence(backend->device, &create, 0, &frame.fence);
         return result;
+    }
+    if (backend->submit_failures != 0) {
+        vulkan_log(backend, "vulkan: frame submission works again after %u failures", backend->submit_failures);
+        backend->submit_failures = 0;
     }
     backend->bindless_submitted = frame.bindless_serial;
     backend->present_image = frame.acquired_image;
@@ -6409,7 +6521,8 @@ extern "C" VkResult vulkan_swapchain_present(s_vulkan_backend *backend)
 {
     uint32_t image = backend->present_image;
     if (image == VULKAN_NO_IMAGE || backend->swapchain == VK_NULL_HANDLE) {
-        vulkan_log(backend, "vulkan: vulkan_swapchain_present without an acquired image in the last frame");
+        if (backend->submit_failures == 0) // a failed frame says so itself (vulkan_frame_end)
+            vulkan_log(backend, "vulkan: vulkan_swapchain_present without an acquired image in the last frame");
         return VK_ERROR_UNKNOWN;
     }
     backend->present_image = VULKAN_NO_IMAGE;
