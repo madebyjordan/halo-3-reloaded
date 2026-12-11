@@ -16230,6 +16230,45 @@ void xe_memexport_sync_ranges(const s_shader_pack_xenos &cs, uint64_t hash, cons
     }
 }
 
+// Without device addresses (ABI 7) the shaders' addresses are offsets into the views xe_bind bound. The same spans as
+// the fast path's, with each buffer's tag in the high word so spans of different buffers never meet, go to the Vulkan
+// backend: the particle dispatches all export into one buffer, and by buffers each waited for the one before.
+uint32_t xe_buffer_tag(const s_gpu_buffer *buffer)
+{
+    return buffer != 0 ? ((uint32_t)mix64(key_of(buffer)) & 0x7fffffffu) | 1u : 0u;
+}
+
+void xe_memexport_views_ranges(const s_shader_pack_xenos &cs, const s_shader_entry *cs_entry, const xe_system &sys,
+                               const xe_vertex_fetch &fetch, uint32_t read_slots,
+                               s_gpu_buffer *const stream_views[XE_D3D12_VERTEX_STREAMS])
+{
+    [[clang::uninitialized]] xe_system tagged_sys;
+    memcpy(&tagged_sys, &sys, sizeof(sys));
+    for (auto &m : tagged_sys.memexport) {
+        if (m[1] == 0)
+            continue;
+        const s_gpu_buffer *buffer = 0;
+        // newest first, as xe_memexport_streams found it: an older export at the same address is not the one bound
+        for (uint32_t i = g_xe_exports.count; i-- > 0 && buffer == 0;)
+            if (g_xe_exports.items[i].gpu_dword == m[0])
+                buffer = g_xe_exports.items[i].buffer;
+        if (buffer == 0)
+            return; // not known: by buffers
+        m[3] = xe_buffer_tag(buffer);
+    }
+    [[clang::uninitialized]] xe_vertex_fetch tagged_fetch;
+    memcpy(&tagged_fetch, &fetch, sizeof(fetch));
+    for (uint32_t slots = read_slots; slots != 0; slots &= slots - 1u) {
+        const uint32_t slot = (uint32_t)__builtin_ctz(slots);
+        tagged_fetch.stream[slot].address_hi = xe_buffer_tag(stream_views[slot]);
+    }
+    [[clang::uninitialized]] s_xe_memexport_sync sync;
+    sync.count = 0;
+    xe_memexport_sync_ranges(cs, (uint64_t)cs_entry->hash_hi << 32 | cs_entry->hash_lo, tagged_sys, tagged_fetch,
+                             read_slots, sync);
+    vulkan_gpu_memexport_ranges(g_gpu, sync.ranges, sync.count);
+}
+
 // A memexport vertex shader's compute pipeline (one per module: the same module makes the same pipeline). With the
 // pipeline prewarm, a worker compiled it when the shader was created (or is compiling it: waited for). Never deferred
 // (HALO3_PIPELINE_ASYNC): a skipped dispatch would lose the memory it exports.
@@ -16316,7 +16355,7 @@ void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
     uint32_t export_slots = 0;
     s_gpu_buffer *stream_views[XE_D3D12_VERTEX_STREAMS];
     if (!xe_vertex_fetch_fill(draw, dirty_mask, cs, &range, live->rows[k_xe_block_vertex_fetch], &vertex_fetch, g_vk ? 0 : stream_views,
-                              &vf_ptr, &vf_gen, g_vk ? &export_slots : 0))
+                              &vf_ptr, &vf_gen, &export_slots))
         return;
     if (!g_xe_abi6 && !xe_texture_set(draw.packet, metas, 1, &textures, &linear_gamma_mask))
         return;
@@ -16333,6 +16372,9 @@ void xenos_memexport_draw(s_draw_geometry draw, uint64_t dirty_mask, const s_sha
         xe_memexport_sync_ranges(cs, (uint64_t)cs_entry->hash_hi << 32 | cs_entry->hash_lo, sys, *vf_ptr, read_slots, sync);
         gpu_fp_dispatch_memexport(g_vk, (count + 63u) / 64u, sync.ranges, sync.count);
     } else {
+        if (g_gpu->caps.kind == k_gpu_backend_vulkan)
+            xe_memexport_views_ranges(cs, cs_entry, sys, *vf_ptr, export_slots & live->rows[k_xe_block_vertex_fetch].bits[0],
+                                      stream_views);
         gpu_cmd_dispatch(g_gpu, (count + 63u) / 64u, 1, 1);
         gpu_cmd_memory_barrier(g_gpu);
     }

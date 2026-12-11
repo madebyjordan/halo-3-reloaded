@@ -27,6 +27,9 @@ struct s_gpu_fp_memexport_range {
 };
 
 s_gpu_fastpath *gpu_fp_from_device(s_gpu_backend *device);
+// Without the fast path (no device addresses): the next gpu_cmd_dispatch's memexport ranges, so the Vulkan backend
+// batches dispatches that touch different records of one buffer (vulkan_gpu.cpp). Ignored by other backends.
+extern "C" void vulkan_gpu_memexport_ranges(s_gpu_backend *gpu, const s_gpu_fp_memexport_range *ranges, uint32_t count);
 bool gpu_fp_supports_xenos_abi6(s_gpu_fastpath *fp);
 uint32_t gpu_fp_frame_count(const s_gpu_fastpath *fp);
 uint32_t gpu_fp_frame_index(const s_gpu_fastpath *fp);
