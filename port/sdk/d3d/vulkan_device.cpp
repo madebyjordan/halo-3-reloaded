@@ -14952,6 +14952,8 @@ t_list<s_xe_pipeline_key> g_xe_keys; // userdata keys and new observations, in f
 t_list<s_xe_replay> g_xe_replay;     // fixed after startup, until the workers are joined
 s_map g_xe_replay_index;
 uint32_t g_xe_key_pack;
+t_list<s_xe_replay *> g_xe_async_jobs; // the draw thread's: monolithic pipelines given to the workers (xe_pipeline_async)
+s_map g_xe_async_index;                // hash -> head of collision chain (g_xe_async_jobs index + 1)
 
 void xe_key_cache_load();
 void xe_key_cache_write(s_xe_key_file_header *file);
@@ -14973,6 +14975,8 @@ struct s_prewarm {
     t_list<s_xe_library *> queue;
     t_list<s_xe_library *> urgent; // HALO3_PIPELINE_ASYNC: libraries a skipped draw needs, before the queue
     uint32_t queue_head;
+    t_list<s_xe_replay *> async; // HALO3_PIPELINE_ASYNC without libraries: monolithic pipelines a skipped draw needs
+    uint32_t async_head;
     t_list<s_xe_optimize> optimize, optimized;
     uint32_t optimize_head;
     // statistics (under monitor)
@@ -15101,10 +15105,22 @@ void prewarm_worker(void *)
     for (;;) {
         while (!p.quit && p.urgent.count == 0 && p.queue_head == p.queue.count && !p.save_requested &&
                p.replay_urgent == 0 && p.replay_head == g_xe_replay.count && p.key_save == 0 &&
-               p.optimize_head == p.optimize.count)
+               p.optimize_head == p.optimize.count && p.async_head == p.async.count)
             port_gpu_monitor_wait(p.monitor);
         if (p.quit)
             break;
+        if (p.replay_urgent == 0 && p.async_head < p.async.count) { // a skipped draw's pipeline, before the prewarm
+            s_xe_replay &job = *p.async.items[p.async_head++];
+            if (p.async_head == p.async.count)
+                p.async_head = p.async.count = 0;
+            job.status = k_xe_replay_building;
+            port_gpu_monitor_unlock(p.monitor);
+            s_gpu_pipeline *pipeline = xe_replay_build(job);
+            port_gpu_monitor_lock(p.monitor);
+            job.pipeline = pipeline;
+            job.status = k_xe_replay_done;
+            continue;
+        }
         if (p.key_save != 0 && p.replay_urgent == 0) {
             s_xe_key_file_header *file = p.key_save;
             p.key_save = 0;
@@ -15243,6 +15259,14 @@ void prewarm_stop()
     g_xe_replay.release();
     g_xe_keys.release();
     map_free(&g_xe_replay_index);
+    for (uint32_t i = 0; i < g_xe_async_jobs.count; i++) {
+        if (g_xe_async_jobs.items[i]->pipeline != 0)
+            gpu_pipeline_destroy(g_gpu, g_xe_async_jobs.items[i]->pipeline);
+        free(g_xe_async_jobs.items[i]);
+    }
+    g_xe_async_jobs.release();
+    map_free(&g_xe_async_index);
+    p.async.release();
     free(p.key_save);
     if (g_xe_link_layout_monitor != 0)
         port_gpu_monitor_destroy(g_xe_link_layout_monitor);
@@ -15889,6 +15913,57 @@ s_gpu_pipeline *xe_replay_take(s_xe_replay *job, bool allow_defer, bool *pending
     return pipeline;
 }
 
+// HALO3_PIPELINE_ASYNC without pipeline libraries: a pipeline not seen before is compiled whole on a worker and the
+// draws that need it are skipped until it is done (on the draw thread one took up to a second on a slow driver).
+// 0 and not pending: build it here (out of memory, or the worker's build failed).
+s_gpu_pipeline *xe_pipeline_async(const s_xe_pipeline_key &key, uint32_t hash, uint32_t vertex_module,
+                                  uint32_t pixel_module, bool *pending)
+{
+    s_prewarm &p = g_prewarm;
+    s_xe_replay *job = 0;
+    uint32_t head;
+    if (map_find(&g_xe_async_index, hash, &head)) {
+        for (uint32_t i = head; i != 0 && job == 0; i = g_xe_async_jobs.items[i - 1u]->next)
+            if (memcmp(&g_xe_async_jobs.items[i - 1u]->key, &key, sizeof(key)) == 0)
+                job = g_xe_async_jobs.items[i - 1u];
+    }
+    prewarm_lock();
+    if (job == 0) {
+        s_xe_replay **slot = g_xe_async_jobs.push();
+        s_xe_replay **queued = slot != 0 ? p.async.push() : 0;
+        job = queued != 0 ? (s_xe_replay *)calloc(1, sizeof(s_xe_replay)) : 0;
+        uint32_t *chain = job != 0 ? map_slot(&g_xe_async_index, hash, true) : 0;
+        if (chain == 0) {
+            if (queued != 0)
+                p.async.count--;
+            if (slot != 0)
+                g_xe_async_jobs.count--;
+            free(job);
+            prewarm_unlock();
+            return 0;
+        }
+        job->key = key;
+        job->vertex_module = vertex_module;
+        job->pixel_module = pixel_module;
+        job->status = k_xe_replay_queued;
+        job->next = *chain;
+        *chain = g_xe_async_jobs.count;
+        *slot = job;
+        *queued = job;
+        port_gpu_monitor_broadcast(p.monitor);
+    }
+    s_gpu_pipeline *pipeline = 0;
+    if (job->status != k_xe_replay_done) {
+        p.deferred++;
+        *pending = true;
+    } else {
+        pipeline = job->pipeline;
+        job->pipeline = 0; // the runtime pipeline table now owns it
+    }
+    prewarm_unlock();
+    return pipeline;
+}
+
 void xe_key_observe(s_xe_pipeline_key key)
 {
     if (g_xe_keys.count >= k_xe_key_capacity)
@@ -15982,12 +16057,20 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
     const long long started = pipeline_stats_begin();
     bool pending = false;
     s_gpu_pipeline *pipeline = 0;
-    if (replay != 0) {
-        bool exports = ((vs->flags | (ps != 0 ? ps->flags : 0u)) & k_shader_pack_xenos_memexport) != 0;
+    bool exports = ((vs->flags | (ps != 0 ? ps->flags : 0u)) & k_shader_pack_xenos_memexport) != 0;
 #ifdef HALO3_64BIT
-        exports |= g_export.base != 0;
+    exports |= g_export.base != 0;
 #endif
-        pipeline = xe_replay_take(replay, g_xe_libraries_on && g_xe_async && !exports, &pending, started);
+    // never a draw that exports memory: what it writes would be lost, not only late
+    const bool defer = g_xe_async && g_prewarm.monitor != 0 && !exports;
+    if (replay != 0) {
+        // a saved key the workers have not reached yet: they take it next either way
+        pipeline = xe_replay_take(replay, defer, &pending, started);
+        if (pending)
+            return 0;
+    } else if (defer && !g_xe_libraries_on) {
+        pipeline = xe_pipeline_async(key, hash, vs->module_index, ps != 0 ? ps->module_index : SHADER_PACK_NOT_FOUND,
+                                     &pending);
         if (pending)
             return 0;
     }
