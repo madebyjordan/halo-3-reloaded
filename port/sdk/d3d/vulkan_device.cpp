@@ -14928,6 +14928,10 @@ struct s_xe_replay {
     s_gpu_pipeline *pipeline;
     uint32_t status; // e_xe_replay_status, under the monitor
     uint32_t next;   // hash collision chain, index + 1
+    // without pipeline libraries: the next job with the same vertex / pixel shader (index + 1), and whether the
+    // registration of both its shaders moved it to the front (s_prewarm::promoted)
+    uint32_t next_vs, next_ps;
+    uint32_t promoted;
 };
 
 struct s_xe_key_file_header {
@@ -14952,10 +14956,18 @@ t_list<s_xe_pipeline_key> g_xe_keys; // userdata keys and new observations, in f
 t_list<s_xe_replay> g_xe_replay;     // fixed after startup, until the workers are joined
 s_map g_xe_replay_index;
 uint32_t g_xe_key_pack;
+// Without pipeline libraries (Vulkan 1.2 devices) a shader's registration compiles nothing by itself; what the map
+// will draw is the saved keys made of its shaders. Per pack shader (xenos table index): the first replay job using
+// it as the vertex / pixel shader (index + 1, chained through next_vs / next_ps in file order), and whether the game
+// has registered it.
+uint32_t *g_xe_replay_vs_head, *g_xe_replay_ps_head;
+uint8_t *g_xe_shader_registered;
+uint32_t g_xe_shader_count;
 t_list<s_xe_replay *> g_xe_async_jobs; // the draw thread's: monolithic pipelines given to the workers (xe_pipeline_async)
 s_map g_xe_async_index;                // hash -> head of collision chain (g_xe_async_jobs index + 1)
 
 void xe_key_cache_load();
+void xe_replay_promote(uint32_t xenos);
 void xe_key_cache_write(s_xe_key_file_header *file);
 s_gpu_pipeline *xe_replay_build(const s_xe_replay &job);
 
@@ -14977,6 +14989,9 @@ struct s_prewarm {
     uint32_t queue_head;
     t_list<s_xe_replay *> async; // HALO3_PIPELINE_ASYNC without libraries: monolithic pipelines a skipped draw needs
     uint32_t async_head;
+    // without pipeline libraries: saved keys whose shaders the loading map has registered, ahead of the others
+    t_list<s_xe_replay *> promoted;
+    uint32_t promoted_head, promoted_pending;
     t_list<s_xe_optimize> optimize, optimized;
     uint32_t optimize_head;
     // statistics (under monitor)
@@ -15105,6 +15120,7 @@ void prewarm_worker(void *)
     for (;;) {
         while (!p.quit && p.urgent.count == 0 && p.queue_head == p.queue.count && !p.save_requested &&
                p.replay_urgent == 0 && p.replay_head == g_xe_replay.count && p.key_save == 0 &&
+               p.promoted_head == p.promoted.count &&
                p.optimize_head == p.optimize.count && p.async_head == p.async.count)
             port_gpu_monitor_wait(p.monitor);
         if (p.quit)
@@ -15130,8 +15146,12 @@ void prewarm_worker(void *)
             port_gpu_monitor_lock(p.monitor);
             continue;
         }
-        if (p.replay_urgent != 0 || (p.urgent.count == 0 && p.replay_head < g_xe_replay.count)) {
-            s_xe_replay &job = p.replay_urgent != 0 ? *p.replay_urgent : g_xe_replay.items[p.replay_head++];
+        if (p.replay_urgent != 0 ||
+            (p.urgent.count == 0 && (p.promoted_head < p.promoted.count || p.replay_head < g_xe_replay.count))) {
+            // a draw's key, then the loading map's keys, then the rest in file order
+            s_xe_replay &job = p.replay_urgent != 0                 ? *p.replay_urgent
+                               : p.promoted_head < p.promoted.count ? *p.promoted.items[p.promoted_head++]
+                                                                    : g_xe_replay.items[p.replay_head++];
             p.replay_urgent = 0;
             if (job.status != k_xe_replay_queued)
                 continue;
@@ -15144,6 +15164,8 @@ void prewarm_worker(void *)
             p.replay_built += pipeline != 0 ? 1u : 0u;
             if ((uint32_t)(&job - g_xe_replay.items) < p.seed_count)
                 p.seed_pending--;
+            if (job.promoted)
+                p.promoted_pending--;
             port_gpu_monitor_broadcast(p.monitor);
             continue;
         }
@@ -15206,6 +15228,10 @@ void prewarm_start()
         return;
     const uint32_t cpus = port_gpu_cpu_count();
     uint32_t threads = cpus <= 4u ? 1u : cpus / 2u;
+    // Without pipeline libraries every pipeline is a whole compile (no shared parts): a 3-4 core CPU gets a second
+    // low-priority worker so a map's saved pipelines are ready sooner.
+    if (!g_xe_libraries_on && cpus >= 3u && cpus <= 4u)
+        threads = 2u;
     if (const char *setting = getenv("HALO3_PIPELINE_THREADS")) {
         threads = 0;
         for (const char *c = setting; *c >= '0' && *c <= '9' && threads < 100u; c++)
@@ -15267,6 +15293,13 @@ void prewarm_stop()
     g_xe_async_jobs.release();
     map_free(&g_xe_async_index);
     p.async.release();
+    p.promoted.release();
+    free(g_xe_replay_vs_head);
+    free(g_xe_replay_ps_head);
+    free(g_xe_shader_registered);
+    g_xe_replay_vs_head = g_xe_replay_ps_head = 0;
+    g_xe_shader_registered = 0;
+    g_xe_shader_count = 0;
     free(p.key_save);
     if (g_xe_link_layout_monitor != 0)
         port_gpu_monitor_destroy(g_xe_link_layout_monitor);
@@ -15457,6 +15490,8 @@ void xe_prewarm_shader(uint32_t xenos)
     s_shader_pack_xenos meta;
     if (g_prewarm.monitor == 0 || !shader_pack_get_xenos(g_pack, xenos, &meta))
         return;
+    if (!g_xe_libraries_on)
+        xe_replay_promote(xenos);
     if (meta.model == 5) // compute: few, slow to compile, and never deferred (they export memory): first
         xe_library_prewarm(xe_library(k_xe_part_compute, meta.module_index, 0, 0, 0), true);
     else if (meta.model == 4 && g_xe_libraries_on) // fragment
@@ -15718,6 +15753,74 @@ bool xe_key_cache_add(const s_xe_key_file_header &file, uint32_t size, bool seed
     return true;
 }
 
+// Without pipeline libraries: chains the replay jobs by vertex and pixel shader (xe_replay_promote). Built in
+// reverse so each chain runs in file order (saved keys are in first-use order).
+void xe_replay_index_shaders()
+{
+    const uint32_t count = shader_pack_xenos_count(g_pack);
+    if (g_xe_libraries_on || g_xe_replay.count == 0 || count == 0)
+        return;
+    g_xe_replay_vs_head = (uint32_t *)calloc(count, sizeof(uint32_t));
+    g_xe_replay_ps_head = (uint32_t *)calloc(count, sizeof(uint32_t));
+    g_xe_shader_registered = (uint8_t *)calloc(count, 1);
+    if (g_xe_replay_vs_head == 0 || g_xe_replay_ps_head == 0 || g_xe_shader_registered == 0) {
+        free(g_xe_replay_vs_head);
+        free(g_xe_replay_ps_head);
+        free(g_xe_shader_registered);
+        g_xe_replay_vs_head = g_xe_replay_ps_head = 0;
+        g_xe_shader_registered = 0;
+        return;
+    }
+    g_xe_shader_count = count;
+    for (uint32_t i = g_xe_replay.count; i-- != 0;) {
+        s_xe_replay &job = g_xe_replay.items[i];
+        if (job.key.vertex < count) {
+            job.next_vs = g_xe_replay_vs_head[job.key.vertex];
+            g_xe_replay_vs_head[job.key.vertex] = i + 1u;
+        }
+        if (job.key.pixel < count) {
+            job.next_ps = g_xe_replay_ps_head[job.key.pixel];
+            g_xe_replay_ps_head[job.key.pixel] = i + 1u;
+        }
+    }
+}
+
+// Called with the monitor held: queues the job ahead of the file-order walk once both its shaders are registered.
+uint32_t xe_replay_promote_job(s_xe_replay &job)
+{
+    if (job.promoted || job.status != k_xe_replay_queued || !g_xe_shader_registered[job.key.vertex] ||
+        (job.key.pixel != SHADER_PACK_NOT_FOUND && !g_xe_shader_registered[job.key.pixel]))
+        return 0;
+    s_xe_replay **slot = g_prewarm.promoted.push();
+    if (slot == 0)
+        return 0;
+    *slot = &job;
+    job.promoted = 1;
+    g_prewarm.promoted_pending++;
+    return 1;
+}
+
+// A shader the game created (a map loading its shaders): the saved pipelines made of it and of shaders already
+// registered go to the workers first, so the map's own pipelines are compiled while it loads instead of when its
+// first frames draw them.
+void xe_replay_promote(uint32_t xenos)
+{
+    if (g_xe_shader_registered == 0 || xenos >= g_xe_shader_count || g_prewarm.monitor == 0)
+        return;
+    prewarm_lock();
+    if (!g_xe_shader_registered[xenos]) {
+        g_xe_shader_registered[xenos] = 1;
+        uint32_t added = 0;
+        for (uint32_t i = g_xe_replay_vs_head[xenos]; i != 0; i = g_xe_replay.items[i - 1u].next_vs)
+            added += xe_replay_promote_job(g_xe_replay.items[i - 1u]);
+        for (uint32_t i = g_xe_replay_ps_head[xenos]; i != 0; i = g_xe_replay.items[i - 1u].next_ps)
+            added += xe_replay_promote_job(g_xe_replay.items[i - 1u]);
+        if (added != 0)
+            port_gpu_monitor_broadcast(g_prewarm.monitor);
+    }
+    prewarm_unlock();
+}
+
 void xe_key_cache_load()
 {
     g_xe_key_pack = xe_key_pack_signature();
@@ -15775,6 +15878,7 @@ void xe_key_cache_load()
         xe_key_cache_add(*file, size, false);
     g_prewarm.key_saved = g_xe_keys.count;
     free(file);
+    xe_replay_index_shaders();
 }
 
 void xe_key_cache_write(s_xe_key_file_header *file)
@@ -15851,18 +15955,22 @@ void xe_replay_prepare_scene(s_xe_replay *job)
     p.first_seeded_scene = true;
     const long long started = xe_ticks();
     prewarm_lock();
-    const uint32_t pending = p.seed_pending;
-    while (p.seed_pending != 0 && xe_ticks_ms(started, xe_ticks()) < 2000.0) {
+    // without libraries the loading map's own keys (xe_replay_promote) are what its first frames draw: those, when
+    // the map has any, rather than the whole shipped list
+    const bool map_keys = !g_xe_libraries_on && p.promoted.count != 0;
+    uint32_t *const waiting = map_keys ? &p.promoted_pending : &p.seed_pending;
+    const uint32_t pending = *waiting;
+    while (*waiting != 0 && xe_ticks_ms(started, xe_ticks()) < 2000.0) {
         prewarm_unlock();
         xe_replay_pump();
         prewarm_lock();
     }
-    const uint32_t remaining = p.seed_pending;
+    const uint32_t remaining = *waiting;
     prewarm_unlock();
     if (pending != 0) {
         char text[144];
-        snprintf(text, sizeof(text), "pipeline seed at first 3D scene: %.1f ms, %u of %u pending keys finished\n",
-                 xe_ticks_ms(started, xe_ticks()), pending - remaining, pending);
+        snprintf(text, sizeof(text), "pipeline seed at first 3D scene: %.1f ms, %u of %u pending %s keys finished\n",
+                 xe_ticks_ms(started, xe_ticks()), pending - remaining, pending, map_keys ? "map" : "shipped");
         device_log_text(text);
     }
 }
@@ -15989,7 +16097,7 @@ void xe_key_observe(s_xe_pipeline_key key)
 
 const char *pipeline_prewarm_status()
 {
-    static char text[384];
+    static char text[512];
     if (!g_xe_libraries_on && g_prewarm.monitor == 0)
         return "";
     prewarm_lock();
@@ -16002,8 +16110,10 @@ const char *pipeline_prewarm_status()
              p.deferred);
     if (g_xe_link_layout_monitor != 0) {
         const size_t length = strlen(text);
-        snprintf(text + length, sizeof(text) - length, "; observed links %u queued, %u built, %u used; %u keys saved",
-                 g_xe_replay.count - p.replay_head, p.replay_built, p.replay_used, p.key_saved);
+        snprintf(text + length, sizeof(text) - length,
+                 "; observed links %u queued, %u built, %u used; %u map keys promoted (%u pending); %u keys saved",
+                 g_xe_replay.count - p.replay_head, p.replay_built, p.replay_used, p.promoted.count,
+                 p.promoted_pending, p.key_saved);
     }
     prewarm_unlock();
     return text;
