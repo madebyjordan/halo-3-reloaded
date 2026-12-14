@@ -50,10 +50,17 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #define IDC_LNK_NOTES     1014
 #define IDC_SEL_VERSION   1015
 #define IDC_BTN_IMPORT    1016
+#define IDC_SEL_RENDERER  1017
 #define IDM_PROF_BASE     2000
 #define IDM_PROF_NEW      2100
 #define IDM_CHAN_RELEASE  2200  // the Version box's list: "Release", then "Beta"
 #define IDM_CHAN_BETA     2201
+#define IDM_RENDERER_BASE 2210  // the Renderer box's list, in RENDERER_* order
+
+// The renderer the game is asked for (HALO3_RENDERER): auto lets the game choose (Vulkan, then what else can start).
+enum { RENDERER_AUTO, RENDERER_VULKAN, RENDERER_D3D12, RENDERER_COUNT };
+static const wchar_t *const k_renderer_values[RENDERER_COUNT] = { L"auto", L"vulkan", L"d3d12" };
+static const wchar_t *const k_renderer_labels[RENDERER_COUNT] = { L"Auto", L"Vulkan", L"Direct3D 12 (experimental)" };
 
 #define WM_APP_PROGRESS (WM_APP + 1)
 #define WM_APP_DONE     (WM_APP + 2)
@@ -94,6 +101,8 @@ typedef struct {
     int     profile_from_cli;
     int     channel;      // the version this copy follows, as chosen: one of CHANNEL_*
     int     skip_launcher;
+    int     renderer;     // RENDERER_*, as chosen in the Renderer box
+    int     renderer_from_env; // HALO3_RENDERER was set before the launcher ran (--renderer, the environment)
     int     custom_shader_pack;
     int     portable_mode;
     int     reextract;
@@ -163,6 +172,7 @@ typedef struct {
     wchar_t  stage_text[256];
     wchar_t  detail_text[512];
     wchar_t  profile_err[128];
+    wchar_t  renderer_label[64]; // the Renderer box's text
 
     CRITICAL_SECTION lock;
     HANDLE   worker_thread;
@@ -454,6 +464,12 @@ static void load_launcher_prefs(void) {
                 trim_ascii(saved_profile);
             } else if (strncmp(line, "skip_launcher=", 14) == 0) {
                 g_cfg.skip_launcher = (atoi(line + 14) != 0);
+            } else if (strncmp(line, "renderer=", 9) == 0) {
+                for (int r = 0; r < RENDERER_COUNT; ++r) {
+                    char value[16];
+                    WideCharToMultiByte(CP_UTF8, 0, k_renderer_values[r], -1, value, sizeof(value), NULL, NULL);
+                    if (strcmp(line + 9, value) == 0) g_cfg.renderer = r;
+                }
             } else if (strncmp(line, "disc_path=", 10) == 0) {
                 wchar_t path[PATH_CAP];
                 if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, line + 10, -1, path, PATH_CAP))
@@ -524,6 +540,8 @@ static int write_launcher_prefs(const wchar_t *path, const wchar_t *disc) {
     }
     if (g_cfg.channel != CHANNEL_UNSET)
         ok = ok && fprintf(f, "channel=%s\n", g_cfg.channel == CHANNEL_BETA ? "beta" : "release") >= 0;
+    if (g_cfg.renderer != RENDERER_AUTO)
+        ok = ok && fprintf(f, "renderer=%ls\n", k_renderer_values[g_cfg.renderer]) >= 0;
     return fclose(f) == 0 && ok;
 }
 
@@ -1885,6 +1903,11 @@ static int launch_game(void) {
         SetEnvironmentVariableW(L"HALO3_GAMERTAG", NULL);
     }
 
+    // The Renderer box, unless --renderer or the environment already said (halo3.ini's [display] renderer counts
+    // when neither does: Auto leaves it to the game).
+    if (!g_cfg.renderer_from_env)
+        SetEnvironmentVariableW(L"HALO3_RENDERER", g_cfg.renderer != RENDERER_AUTO ? k_renderer_values[g_cfg.renderer] : NULL);
+
     wchar_t tmp[64];
     if (GetEnvironmentVariableW(L"HALO3_VULKAN", tmp, 64) == 0)
         SetEnvironmentVariableW(L"HALO3_VULKAN", L"1");
@@ -2207,6 +2230,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
     if (pr == 100) return 0;
     if (pr != 0) return pr;
 
+    {
+        wchar_t renderer[16];
+        g_cfg.renderer_from_env = GetEnvironmentVariableW(L"HALO3_RENDERER", renderer, 16) != 0;
+    }
     load_launcher_prefs();
     if (prepare_only) {
         InitializeCriticalSection(&g_ui.lock);
