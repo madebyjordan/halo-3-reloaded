@@ -2,7 +2,9 @@
 // port/sdk/online/xlive_offline.cpp. A content package (a saved game, a film, a map or game variant, a screenshot,
 // downloadable content) is a host directory; opening one mounts it as the drive "<root name>:" (storage.h).
 // Downloadable content can also be an STFS package file (stfs.h), installed when first opened, or a directory dropped
-// into HALO3_DLC / <data>/dlc; it is read-only (content.c).
+// into HALO3_DLC / <data>/dlc; it is read-only (content.c). Saved content an Xbox 360 made (game and map variants,
+// films, clips, screenshots: STFS package files dropped into HALO3_IMPORT / <data>/import) is imported as the
+// signed-in profile's own the first time its saved games are listed in a run (content.c).
 #ifndef PORT_KERNEL_CONTENT_H
 #define PORT_KERNEL_CONTENT_H
 

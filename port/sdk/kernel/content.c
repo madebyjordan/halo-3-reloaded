@@ -614,6 +614,235 @@ static port_dword port_install(const char *source, char directory[PORT_STORAGE_P
     return result;
 }
 
+// ---- saved content from an Xbox 360 ----
+//
+// A console keeps each game variant, map variant, film, clip and screenshot the title saves in an STFS "CON " package
+// of its own (XCONTENTTYPE_SAVEDGAME), named on the drive by the container name the title gave it: "slayer...",
+// "usermap...", "film..." (content_catalogue.cpp reads the item's type from that prefix). Package files dropped into
+// the import directory (HALO3_IMPORT, else <data>/import; searched PORT_IMPORT_DEPTH directories deep, so a console
+// drive's Content/<XUID>/<title id>/00000001/ tree can be dropped whole) become the signed-in profile's own packages
+// the first time a run lists its saved games: every block checked against the package's hash tables, the files
+// extracted, the package named and displayed as on the console. A package whose file was renamed off the console is
+// named by the type of the file it holds ("variant.slayer": "slayer") and its content id. <host name>.imported beside
+// the package's header records the import, so a package deleted in game is not imported again. The dropped files
+// are only read. Campaign saves and the profile's personal storage are not imported: they belong to the console's
+// profile.
+
+#define PORT_XCONTENTTYPE_SAVEDGAME 1ul
+#define PORT_IMPORT_DEPTH 6  // import/Content/<XUID>/<title>/<type>/<package>
+#define PORT_IMPORT_OWNERS 4 // profiles whose import ran this run
+
+// The container-name prefixes the title gives saved content (content_catalogue.cpp), and the file each holds.
+static const char *const k_import_types[][2] = {
+    { "usermap", "sandbox.map" },         { "ctf", "variant.ctf" },         { "slayer", "variant.slayer" },
+    { "oddball", "variant.oddball" },     { "koth", "variant.koth" },       { "juggernaut", "variant.jugg" },
+    { "territories", "variant.terries" }, { "assault", "variant.assault" }, { "vip", "variant.vip" },
+    { "infection", "variant.zombiez" },   { "film", "feature.film" },       { "clip", "snippet.clip" },
+    { "screenshot", "screen.shot" },
+};
+
+static unsigned long long port_import_owners[PORT_IMPORT_OWNERS]; // under the install lock
+static port_dword port_import_owner_count;                        // under the install lock
+
+typedef struct port_import_walk {
+    unsigned long long owner;
+    port_dword title_id;
+    int depth;
+    char directory[PORT_STORAGE_PATH];
+} port_import_walk;
+
+static int port_starts_with(const char *text, const char *prefix)
+{
+    port_size i = 0;
+    while (prefix[i] != 0 && text[i] == prefix[i])
+        i++;
+    return prefix[i] == 0;
+}
+
+// The import directory: HALO3_IMPORT, else <data>/import (made, so that a user finds where packages go).
+static int port_import_directory(char path[PORT_STORAGE_PATH])
+{
+    const char *setting = getenv("HALO3_IMPORT");
+    if (setting != 0 && setting[0] != 0) {
+        port_size length = port_length(setting);
+        while (length > 1 && (setting[length - 1] == '/' || setting[length - 1] == '\\'))
+            length--;
+        if (length >= PORT_STORAGE_PATH)
+            return 0;
+        __builtin_memcpy(path, setting, length);
+        path[length] = 0;
+        return 1;
+    }
+    return port_storage_data_file("import", path) && port_host_make_directories(path) == PORT_ERROR_SUCCESS;
+}
+
+static void port_import_report(const char *what, const char *name, const char *source, unsigned long long bytes,
+    port_dword error)
+{
+    char text[PORT_STORAGE_PATH + 256];
+    port_size length = 0;
+    text[0] = 0;
+    port_append_text(text, &length, sizeof(text), "content: ");
+    port_append_text(text, &length, sizeof(text), what);
+    port_append_text(text, &length, sizeof(text), " Xbox 360 saved content ");
+    port_append_text(text, &length, sizeof(text), name);
+    port_append_text(text, &length, sizeof(text), " from ");
+    port_append_text(text, &length, sizeof(text), source);
+    if (error != PORT_ERROR_SUCCESS) {
+        port_append_text(text, &length, sizeof(text), ": error ");
+        port_append_number(text, &length, sizeof(text), error);
+    } else {
+        port_append_text(text, &length, sizeof(text), ": ");
+        port_append_number(text, &length, sizeof(text), bytes);
+        port_append_text(text, &length, sizeof(text), " bytes");
+    }
+    port_append_text(text, &length, sizeof(text), "\n");
+    port_write_error(text);
+}
+
+// The container name the open package is saved under: its file name when it is the console's (a known prefix, a name
+// the drive holds), else the type of the file it holds and its content id. Returns 0 for anything else (a campaign
+// save, personal storage).
+static int port_import_name(const port_stfs *package, const char *file_name, char name[PORT_CONTENT_FILE_NAME + 1])
+{
+    char host_name[PORT_CONTENT_HOST_NAME];
+    const port_size count = sizeof(k_import_types) / sizeof(k_import_types[0]);
+    const port_size length = port_length(file_name);
+    for (port_size t = 0; t < count; t++)
+        if (length <= PORT_CONTENT_FILE_NAME && port_starts_with(file_name, k_import_types[t][0]) &&
+            port_host_name(file_name, host_name) && port_stfs_find(package, k_import_types[t][1]) >= 0) {
+            __builtin_memcpy(name, file_name, length + 1);
+            return 1;
+        }
+    for (port_size t = 0; t < count; t++) {
+        if (port_stfs_find(package, k_import_types[t][1]) < 0)
+            continue;
+        char content_id[41];
+        port_hex_bytes(package->summary.content_id, sizeof(package->summary.content_id), content_id);
+        const port_size prefix = port_length(k_import_types[t][0]);
+        port_size digits = PORT_CONTENT_FILE_NAME - prefix;
+        if (digits > 40)
+            digits = 40;
+        __builtin_memcpy(name, k_import_types[t][0], prefix);
+        __builtin_memcpy(name + prefix, content_id, digits);
+        name[prefix + digits] = 0;
+        return 1;
+    }
+    return 0;
+}
+
+// Under the install lock: the package file at `source` imported as one of the owner's saved games, unless it is not
+// one of the title's or was imported before.
+static void port_import_package(const port_import_walk *walk, const char *source, const char *file_name)
+{
+    void *file = 0;
+    unsigned long long size = 0;
+    if (port_host_open_read(source, &file, &size) != PORT_ERROR_SUCCESS)
+        return;
+    port_stfs *package = &port_install_package;
+    char name[PORT_CONTENT_FILE_NAME + 1], directory[PORT_STORAGE_PATH], header[PORT_STORAGE_PATH];
+    char stamp[PORT_STORAGE_PATH], content_id[41];
+    port_dword result = size >= PORT_STFS_PEEK_SIZE ? port_stfs_open(package, port_install_read, file, size, 1)
+                                                    : PORT_ERROR_INVALID_PARAMETER;
+    if (result != PORT_ERROR_SUCCESS || package->summary.title_id != walk->title_id ||
+        package->summary.content_type != PORT_XCONTENTTYPE_SAVEDGAME || !port_import_name(package, file_name, name)) {
+        if (result == PORT_ERROR_FILE_CORRUPT)
+            port_import_report("could not import", file_name, source, 0, result);
+        (void)port_host_close(file, 0);
+        return; // not a package; another title's or type's; a campaign save or personal storage
+    }
+    port_content_package item;
+    __builtin_memset(&item, 0, sizeof(item));
+    item.owner = walk->owner;
+    item.title_id = walk->title_id;
+    item.content_type = PORT_XCONTENTTYPE_SAVEDGAME;
+    __builtin_memcpy(item.file_name, name, port_length(name)); // not terminated at 42 characters, as XCONTENT_DATA's
+    for (int k = 0; k < PORT_CONTENT_DISPLAY_NAME; k++)
+        item.display_name[k] = package->summary.display_name[k];
+    if (item.display_name[0] == 0)
+        for (int k = 0; name[k] != 0; k++)
+            item.display_name[k] = (unsigned char)name[k];
+    result = port_package_paths(&item, directory, header);
+    const port_size length = port_length(directory);
+    if (result == PORT_ERROR_SUCCESS && length + sizeof(".imported") > PORT_STORAGE_PATH)
+        result = PORT_ERROR_FILENAME_EXCED_RANGE;
+    if (result != PORT_ERROR_SUCCESS) {
+        port_import_report("could not import", name, source, 0, result);
+        (void)port_host_close(file, 0);
+        return;
+    }
+    __builtin_memcpy(stamp, directory, length);
+    __builtin_memcpy(stamp + length, ".imported", sizeof(".imported"));
+    port_dword stamp_size = 0;
+    port_content_lock();
+    const int seen = port_host_read_file(stamp, content_id, sizeof(content_id), &stamp_size) == PORT_ERROR_SUCCESS ||
+                     port_host_directory_exists(directory);
+    if (!seen)
+        result = port_host_make_directories(directory);
+    port_content_unlock();
+    if (seen) {
+        (void)port_host_close(file, 0);
+        return; // imported before (and perhaps deleted since), or the profile has a package of that name
+    }
+    unsigned long long bytes = 0;
+    if (result == PORT_ERROR_SUCCESS)
+        result = port_extract_package(package, directory, &bytes);
+    if (result == PORT_ERROR_SUCCESS)
+        result = port_write_header(header, &item);
+    if (result == PORT_ERROR_SUCCESS) {
+        port_hex_bytes(package->summary.content_id, sizeof(package->summary.content_id), content_id);
+        result = port_host_write_file_atomic(stamp, content_id, 40);
+    }
+    if (result != PORT_ERROR_SUCCESS) {
+        port_content_lock();
+        (void)port_remove_package(directory, header);
+        port_content_unlock();
+    }
+    port_import_report(result == PORT_ERROR_SUCCESS ? "imported" : "could not import", name, source, bytes, result);
+    (void)port_host_close(file, 0);
+}
+
+static int port_import_visit(void *context, const char *name, int is_directory)
+{
+    port_import_walk *walk = (port_import_walk *)context;
+    char path[PORT_STORAGE_PATH];
+    if (name[0] == '.' || !port_join(path, walk->directory, name))
+        return 1;
+    if (!is_directory) {
+        port_import_package(walk, path, name);
+        return 1;
+    }
+    if (walk->depth >= PORT_IMPORT_DEPTH)
+        return 1;
+    char parent[PORT_STORAGE_PATH];
+    __builtin_memcpy(parent, walk->directory, port_length(walk->directory) + 1);
+    __builtin_memcpy(walk->directory, path, port_length(path) + 1);
+    walk->depth++;
+    (void)port_host_list_directory(walk->directory, port_import_visit, walk);
+    walk->depth--;
+    __builtin_memcpy(walk->directory, parent, port_length(parent) + 1);
+    return 1;
+}
+
+// Not under the content lock: the import directory's saved content imported for the owner, once a run.
+static void port_import_saved_content(unsigned long long owner, port_dword title_id)
+{
+    static port_import_walk walk; // under the install lock
+    port_install_lock();
+    int done = port_import_owner_count == PORT_IMPORT_OWNERS;
+    for (port_dword i = 0; i < port_import_owner_count && !done; i++)
+        done = port_import_owners[i] == owner;
+    if (!done) {
+        port_import_owners[port_import_owner_count++] = owner;
+        walk.owner = owner;
+        walk.title_id = title_id;
+        walk.depth = 0;
+        if (port_import_directory(walk.directory))
+            (void)port_host_list_directory(walk.directory, port_import_visit, &walk);
+    }
+    port_install_unlock();
+}
+
 port_dword PORT_MS_ABI port_content_device_space(unsigned long long *total, unsigned long long *available)
 {
     char path[PORT_STORAGE_PATH];
@@ -939,6 +1168,8 @@ port_dword PORT_MS_ABI port_content_list(unsigned long long owner, port_dword ti
     port_dword *total)
 {
     *count = *total = 0;
+    if (owner != 0 && content_type == PORT_XCONTENTTYPE_SAVEDGAME)
+        port_import_saved_content(owner, title_id);
     port_content_lock();
     port_listing *listing = &port_list_scratch;
     port_dword result = port_list_sources(owner, title_id, content_type, listing);
