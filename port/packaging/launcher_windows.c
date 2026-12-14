@@ -1560,60 +1560,74 @@ static int is_360_saved_content(const wchar_t *path) {
            head[0x360] == 0x4D && head[0x361] == 0x53 && head[0x362] == 0x07 && head[0x363] == 0xE6;
 }
 
+// Every Halo 3 package an Xbox 360 saved under `dir` (a console drive's Content tree too) copied into `import_dir`.
+static void import_360_walk(const wchar_t *dir, const wchar_t *import_dir, int depth, int *added, int *failed) {
+    wchar_t pattern[PATH_CAP], path[PATH_CAP], target[PATH_CAP];
+    WIN32_FIND_DATAW entry;
+    if (!join_path(pattern, PATH_CAP, dir, L"*")) return;
+    HANDLE find = FindFirstFileW(pattern, &entry);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (entry.cFileName[0] == L'.' || !join_path(path, PATH_CAP, dir, entry.cFileName)) continue;
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (depth < 6 && !(entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT))
+                import_360_walk(path, import_dir, depth + 1, added, failed);
+        } else if (is_360_saved_content(path)) {
+            if (join_path(target, PATH_CAP, import_dir, entry.cFileName) && CopyFileW(path, target, FALSE)) ++*added;
+            else ++*failed;
+        }
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+}
+
+// The folder picker (IFileOpenDialog, FOS_PICKFOLDERS). Its class and interface ids are here so that the launcher
+// links against nothing new.
+static const CLSID k_clsid_file_open_dialog =
+    { 0xdc1c5a9c, 0xe88a, 0x4dde, { 0xa5, 0xa1, 0x60, 0xf8, 0x2a, 0x20, 0xae, 0xf7 } };
+static const IID k_iid_file_open_dialog =
+    { 0xd57c7288, 0xd4ad, 0x4768, { 0xbe, 0x02, 0x9d, 0x96, 0x95, 0x32, 0xd9, 0x60 } };
+
+static int pick_folder(HWND hwnd, const wchar_t *title, wchar_t path[PATH_CAP]) {
+    IFileOpenDialog *dialog = NULL;
+    IShellItem *item = NULL;
+    wchar_t *name = NULL;
+    DWORD options = 0;
+    int ok = 0;
+    path[0] = 0;
+    if (FAILED(CoCreateInstance(&k_clsid_file_open_dialog, NULL, CLSCTX_INPROC_SERVER, &k_iid_file_open_dialog,
+                                (void **)&dialog)))
+        return 0;
+    if (SUCCEEDED(dialog->lpVtbl->GetOptions(dialog, &options)) &&
+        SUCCEEDED(dialog->lpVtbl->SetOptions(dialog, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)) &&
+        SUCCEEDED(dialog->lpVtbl->SetTitle(dialog, title)) && SUCCEEDED(dialog->lpVtbl->Show(dialog, hwnd)) &&
+        SUCCEEDED(dialog->lpVtbl->GetResult(dialog, &item)) &&
+        SUCCEEDED(item->lpVtbl->GetDisplayName(item, SIGDN_FILESYSPATH, &name)) && wcslen(name) < PATH_CAP) {
+        wcscpy(path, name);
+        ok = 1;
+    }
+    if (name) CoTaskMemFree(name);
+    if (item) item->lpVtbl->Release(item);
+    dialog->lpVtbl->Release(dialog);
+    return ok;
+}
+
 // "Import 360 content": game and map variants, films, clips and screenshots copied off an Xbox 360 (with Horizon,
 // Velocity or the like) are queued under <data>\import; the game makes them the signed-in profile's when it next
 // lists its saved files.
 static void pick_360_content(HWND hwnd) {
-    enum { LIST_CAP = 32768 };
-    wchar_t *list = calloc(LIST_CAP, sizeof(wchar_t));
-    if (!list) return;
-    OPENFILENAMEW ofn;
-    ZeroMemory(&ofn, sizeof(ofn));
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"Xbox 360 saved content (no extension)\0*\0All files (*.*)\0*.*\0";
-    ofn.lpstrFile = list;
-    ofn.nMaxFile = LIST_CAP;
-    ofn.lpstrTitle = L"Choose Halo 3 game variants, map variants, films or clips copied off an Xbox 360";
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT |
-                OFN_EXPLORER;
-    if (!GetOpenFileNameW(&ofn)) {
-        free(list);
-        return;
-    }
-    wchar_t import_dir[PATH_CAP], source[PATH_CAP], target[PATH_CAP], message[256];
-    int added = 0, skipped = 0, failed = 0;
-    if (!join_path(import_dir, PATH_CAP, g_cfg.data_dir, L"import")) {
-        free(list);
-        return;
-    }
+    wchar_t picked[PATH_CAP], import_dir[PATH_CAP], message[256];
+    int added = 0, failed = 0;
+    if (!pick_folder(hwnd, L"Select a folder of Halo 3 content copied off an Xbox 360", picked)) return;
+    if (!join_path(import_dir, PATH_CAP, g_cfg.data_dir, L"import")) return;
     ensure_dir_recursive(import_dir);
-    // One file: its whole path. Several: the directory, then each name, every one terminated, the list by an empty one.
-    const wchar_t *directory = list, *name = list + wcslen(list) + 1;
-    int several = *name != 0;
-    for (const wchar_t *item = several ? name : list; *item; item += wcslen(item) + 1) {
-        if (several ? !join_path(source, PATH_CAP, directory, item) : !join_path(source, PATH_CAP, L"", item)) {
-            ++failed;
-            continue;
-        }
-        const wchar_t *leaf = wcsrchr(source, L'\\');
-        leaf = leaf ? leaf + 1 : source;
-        if (!is_360_saved_content(source)) {
-            ++skipped;
-        } else if (join_path(target, PATH_CAP, import_dir, leaf) && CopyFileW(source, target, FALSE)) {
-            ++added;
-        } else {
-            ++failed;
-        }
-        if (!several) break;
-    }
-    free(list);
-    if (added && !skipped && !failed)
+    import_360_walk(picked, import_dir, 0, &added, &failed);
+    if (added && !failed)
         format_wide(message, 256, L"%d item%ls added. %ls in your saved files the next time you play.", added,
                     added == 1 ? L"" : L"s", added == 1 ? L"It shows up" : L"They show up");
+    else if (added || failed)
+        format_wide(message, 256, L"%d added, %d could not be copied.", added, failed);
     else
-        format_wide(message, 256, L"%d added, %d not Halo 3 Xbox 360 saved content, %d could not be copied.", added,
-                    skipped, failed);
+        format_wide(message, 256, L"That folder holds no Halo 3 content saved on an Xbox 360.");
     ui_set_status(-1, added == 0, added ? NULL : L"Nothing was imported", message);
 }
 
