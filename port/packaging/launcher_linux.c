@@ -126,7 +126,10 @@ enum {
     BTN_DATA,
     BTN_ODST,
     BTN_CANCEL,
+    BTN_IMPORT,
 };
+
+#define PICK_360_CONTENT 2 // pick_path_native: a folder of Halo 3 content copied off an Xbox 360
 
 typedef struct {
     int id;
@@ -1913,9 +1916,10 @@ static int pick_via_portal(Window xwin, int pick_dir, char *out_path, size_t out
     char parent_str[64] = "";
     if (xwin) snprintf(parent_str, sizeof(parent_str), "x11:%lx", (unsigned long)xwin);
     const char *parent_ptr = parent_str;
-    const char *title = pick_dir
-        ? "Select extracted Halo 3 disc folder (containing default.xex)"
-        : "Select your retail Halo 3 Xbox 360 .ISO";
+    const char *title = pick_dir == PICK_360_CONTENT
+        ? "Select a folder of Halo 3 content copied off an Xbox 360"
+        : pick_dir ? "Select extracted Halo 3 disc folder (containing default.xex)"
+                   : "Select your retail Halo 3 Xbox 360 .ISO";
 
     DBusMessageIter iter, dict;
     g_dbus.dbus_message_iter_init_append(msg, &iter);
@@ -2050,7 +2054,15 @@ static int pick_path_native(Window xwin, int pick_dir, char *out, size_t cap,
 
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = "/";
-    if (pick_dir) {
+    if (pick_dir == PICK_360_CONTENT) {
+        const char *kd[] = { "kdialog", "--title", "Select a folder of Halo 3 content copied off an Xbox 360",
+                             "--getexistingdirectory", home, NULL };
+        r = run_picker_cmd(kd, out, cap);
+        if (r >= 0) return r;
+        const char *zn[] = { "zenity", "--file-selection", "--directory",
+                             "--title=Select a folder of Halo 3 content copied off an Xbox 360", NULL };
+        return run_picker_cmd(zn, out, cap);
+    } else if (pick_dir) {
         const char *kd[] = { "kdialog", "--title", "Select extracted Halo 3 disc folder", "--getexistingdirectory", home, NULL };
         r = run_picker_cmd(kd, out, cap);
         if (r >= 0) return r;
@@ -2064,6 +2076,79 @@ static int pick_path_native(Window xwin, int pick_dir, char *out, size_t cap,
                              "--file-filter=Xbox 360 ISO (*.iso) | *.iso *.ISO", "--file-filter=All files | *", NULL };
         return run_picker_cmd(zn, out, cap);
     }
+}
+
+// Whether the file is a package an Xbox 360 saved for Halo 3: "CON " (console-signed), the title's id at 0x360, a
+// saved game (XCONTENTTYPE_SAVEDGAME) at 0x344 (stfs.h). The game imports what is under <data>/import (content.c).
+static int is_360_saved_content(const char *path) {
+    unsigned char head[0x364];
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t got = read(fd, head, sizeof(head));
+    close(fd);
+    return got == (ssize_t)sizeof(head) && memcmp(head, "CON ", 4) == 0 &&
+           head[0x344] == 0 && head[0x345] == 0 && head[0x346] == 0 && head[0x347] == 1 &&
+           head[0x360] == 0x4D && head[0x361] == 0x53 && head[0x362] == 0x07 && head[0x363] == 0xE6;
+}
+
+static int copy_whole_file(const char *from, const char *to) {
+    int in = open(from, O_RDONLY | O_CLOEXEC);
+    if (in < 0) return 0;
+    int out = open(to, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    int ok = out >= 0;
+    char buf[65536];
+    ssize_t n;
+    while (ok && (n = read(in, buf, sizeof(buf))) != 0) {
+        if (n < 0) { if (errno == EINTR) continue; ok = 0; break; }
+        for (ssize_t done = 0; ok && done < n;) {
+            ssize_t w = write(out, buf + done, (size_t)(n - done));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) ok = 0; else done += w;
+        }
+    }
+    if (out >= 0 && close(out) != 0) ok = 0;
+    close(in);
+    if (!ok) unlink(to);
+    return ok;
+}
+
+// Every Halo 3 package an Xbox 360 saved under `dir` (a console drive's Content tree too) copied into `import_dir`.
+static void import_360_walk(const char *dir, const char *import_dir, int depth, int *added, int *failed) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (e->d_name[0] == '.') continue;
+        char path[PATH_CAP], target[PATH_CAP];
+        struct stat st;
+        if (!join_path(path, sizeof(path), dir, e->d_name) || stat(path, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 6) import_360_walk(path, import_dir, depth + 1, added, failed);
+        } else if (S_ISREG(st.st_mode) && is_360_saved_content(path)) {
+            if (join_path(target, sizeof(target), import_dir, e->d_name) && copy_whole_file(path, target)) ++*added;
+            else ++*failed;
+        }
+    }
+    closedir(d);
+}
+
+// "Import 360 Content": game and map variants, films, clips and screenshots copied off an Xbox 360 (with Horizon,
+// Velocity or the like) are queued under <data>/import; the game makes them the signed-in profile's when it next lists
+// its saved files.
+static void import_360_content(const char *picked) {
+    char import_dir[PATH_CAP], message[256];
+    int added = 0, failed = 0;
+    if (!join_path(import_dir, sizeof(import_dir), g_cfg.data_dir, "import")) return;
+    ensure_dir_recursive(import_dir);
+    import_360_walk(picked, import_dir, 0, &added, &failed);
+    if (added && !failed)
+        snprintf(message, sizeof(message), "%d item%s added. %s in your saved files the next time you play.", added,
+                 added == 1 ? "" : "s", added == 1 ? "It shows up" : "They show up");
+    else if (added || failed)
+        snprintf(message, sizeof(message), "%d added, %d could not be copied.", added, failed);
+    else
+        snprintf(message, sizeof(message), "That folder holds no Halo 3 content saved on an Xbox 360.");
+    ui_set_status(-1, added == 0, added ? NULL : "Nothing was imported", message);
 }
 
 static void open_folder_in_desktop(const char *path) {
@@ -2284,6 +2369,7 @@ static void xgui_layout_buttons(XGui *g) {
         g->btns[g->nbtns++] = (UiButton){ BTN_REBUILD, c3, y1, bw, bh, 0, 1, 1, "Rebuild Shaders" };
     g->btns[g->nbtns++] = (UiButton){ BTN_DATA,   c0, y2, bw, bh, 0, 1,    1, "Open Data Folder" };
     g->btns[g->nbtns++] = (UiButton){ BTN_ODST,   c1, y2, bw, bh, 0, idle, 1, "Add ODST Disc 2 DLC" };
+    g->btns[g->nbtns++] = (UiButton){ BTN_IMPORT, c2, y2, bw, bh, 0, idle, 1, "Import 360 Content" };
     g->btns[g->nbtns++] = (UiButton){ BTN_CANCEL, c3, y2, bw, bh, 0, 1,    1, idle ? "Close" : "Cancel" };
 }
 
@@ -2908,6 +2994,15 @@ static int run_setup_gui(int auto_start, int error_only, const char *err_title, 
                         } else if (pr < 0) {
                             ui_set_status(0, 1, "No File Picker Found",
                                           "Pass --odst-dlc /path/to/ODST_Disc2.iso to extract ODST DLC.");
+                        }
+                    } else if (clicked == BTN_IMPORT) {
+                        char picked[PATH_CAP];
+                        int pr = pick_path_native(g.win, PICK_360_CONTENT, picked, sizeof(picked), xgui_pump_expose, &g);
+                        if (pr == 1) {
+                            import_360_content(picked);
+                        } else if (pr < 0) {
+                            ui_set_status(0, 1, "No File Picker Found",
+                                          "Copy the content into the import folder in the data folder instead.");
                         }
                     } else if (clicked == BTN_DATA) {
                         open_folder_in_desktop(g_cfg.data_dir);

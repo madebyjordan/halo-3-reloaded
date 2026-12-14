@@ -49,6 +49,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #define IDC_BTN_UPDATE    1013
 #define IDC_LNK_NOTES     1014
 #define IDC_SEL_VERSION   1015
+#define IDC_BTN_IMPORT    1016
 #define IDM_PROF_BASE     2000
 #define IDM_PROF_NEW      2100
 #define IDM_CHAN_RELEASE  2200  // the Version box's list: "Release", then "Beta"
@@ -1543,6 +1544,77 @@ static void pick_odst_dlc_file(HWND hwnd) {
     wcsncpy(g_cfg.odst_dlc_src, path, PATH_CAP - 1);
     g_ui.odst_only_job = 1;
     start_setup_worker();
+}
+
+// Whether the file is a package an Xbox 360 saved for Halo 3: "CON " (console-signed), the title's id at 0x360, a
+// saved game (XCONTENTTYPE_SAVEDGAME) at 0x344 (stfs.h). The game imports what is under <data>\import (content.c).
+static int is_360_saved_content(const wchar_t *path) {
+    unsigned char head[0x364];
+    DWORD got = 0;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    BOOL ok = ReadFile(file, head, sizeof(head), &got, NULL);
+    CloseHandle(file);
+    return ok && got == sizeof(head) && memcmp(head, "CON ", 4) == 0 &&
+           head[0x344] == 0 && head[0x345] == 0 && head[0x346] == 0 && head[0x347] == 1 &&
+           head[0x360] == 0x4D && head[0x361] == 0x53 && head[0x362] == 0x07 && head[0x363] == 0xE6;
+}
+
+// "Import 360 content": game and map variants, films, clips and screenshots copied off an Xbox 360 (with Horizon,
+// Velocity or the like) are queued under <data>\import; the game makes them the signed-in profile's when it next
+// lists its saved files.
+static void pick_360_content(HWND hwnd) {
+    enum { LIST_CAP = 32768 };
+    wchar_t *list = calloc(LIST_CAP, sizeof(wchar_t));
+    if (!list) return;
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Xbox 360 saved content (no extension)\0*\0All files (*.*)\0*.*\0";
+    ofn.lpstrFile = list;
+    ofn.nMaxFile = LIST_CAP;
+    ofn.lpstrTitle = L"Choose Halo 3 game variants, map variants, films or clips copied off an Xbox 360";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR | OFN_ALLOWMULTISELECT |
+                OFN_EXPLORER;
+    if (!GetOpenFileNameW(&ofn)) {
+        free(list);
+        return;
+    }
+    wchar_t import_dir[PATH_CAP], source[PATH_CAP], target[PATH_CAP], message[256];
+    int added = 0, skipped = 0, failed = 0;
+    if (!join_path(import_dir, PATH_CAP, g_cfg.data_dir, L"import")) {
+        free(list);
+        return;
+    }
+    ensure_dir_recursive(import_dir);
+    // One file: its whole path. Several: the directory, then each name, every one terminated, the list by an empty one.
+    const wchar_t *directory = list, *name = list + wcslen(list) + 1;
+    int several = *name != 0;
+    for (const wchar_t *item = several ? name : list; *item; item += wcslen(item) + 1) {
+        if (several ? !join_path(source, PATH_CAP, directory, item) : !join_path(source, PATH_CAP, L"", item)) {
+            ++failed;
+            continue;
+        }
+        const wchar_t *leaf = wcsrchr(source, L'\\');
+        leaf = leaf ? leaf + 1 : source;
+        if (!is_360_saved_content(source)) {
+            ++skipped;
+        } else if (join_path(target, PATH_CAP, import_dir, leaf) && CopyFileW(source, target, FALSE)) {
+            ++added;
+        } else {
+            ++failed;
+        }
+        if (!several) break;
+    }
+    free(list);
+    if (added && !skipped && !failed)
+        format_wide(message, 256, L"%d item%ls added. %ls in your saved files the next time you play.", added,
+                    added == 1 ? L"" : L"s", added == 1 ? L"It shows up" : L"They show up");
+    else
+        format_wide(message, 256, L"%d added, %d not Halo 3 Xbox 360 saved content, %d could not be copied.", added,
+                    skipped, failed);
+    ui_set_status(-1, added == 0, added ? NULL : L"Nothing was imported", message);
 }
 
 // The updater is a script beside the game. It is absent from copies that something else keeps up to date.

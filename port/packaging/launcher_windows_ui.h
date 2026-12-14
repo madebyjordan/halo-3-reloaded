@@ -411,7 +411,7 @@ static void ui_layout(void) {
     const wchar_t *dlc_hint = g_ui.dlc_loaded
         ? L"The extra maps are installed. Choose the Halo 3: ODST Disc 2 .iso again to replace them."
         : L"Optional. The Halo 3: ODST Disc 2 .iso adds 13 more multiplayer maps, which many online playlists use.";
-    Widget links[3];
+    Widget links[4];
     int count = 0;
     if (screen == SCREEN_NOTES) {
         links[count++] = (Widget){ IDC_LNK_NOTES, WIDGET_LINK, 0, 0, 0, 0, L"Back", NULL, 0, 0, 0 };
@@ -433,6 +433,9 @@ static void ui_layout(void) {
             L"Choose a different Halo 3 .iso. The game is copied from it again.", 0, 0, 0 };
         links[count++] = (Widget){ IDC_BTN_REBUILD, WIDGET_LINK, 0, 0, 0, 0, L"Rebuild shaders",
             L"Try this if the picture looks wrong after a graphics driver update. It takes a few minutes.", 0, 0, 0 };
+        links[count++] = (Widget){ IDC_BTN_IMPORT, WIDGET_LINK, 0, 0, 0, 0, L"Import 360 content",
+            L"Add game variants, map variants, films and clips copied off an Xbox 360. They join your saved files.",
+            0, 0, 0 };
         links[count++] = (Widget){ IDC_BTN_DATA, WIDGET_LINK, 0, 0, 0, 0, L"Open data folder",
             L"Where your saves, settings and logs are kept.", 0, 0, 0 };
     } else {
@@ -1214,6 +1217,9 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
             if (g_ui.ready_to_play) g_cfg.rebuild_shaders = 1;
             g_ui.odst_only_job = 0;
             start_setup_worker();
+            return 0;
+        case IDC_BTN_IMPORT:
+            pick_360_content(hwnd);
             return 0;
         case IDC_BTN_DATA:
             ensure_dir_recursive(g_cfg.data_dir);
