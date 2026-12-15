@@ -619,7 +619,7 @@ EOF
       cp "$wdir/shaderpack.exe"                   "$WIN_STAGE/bin/shaderpack.exe"
       cp "$wdir/extract-odst-dlc.exe"             "$WIN_STAGE/bin/extract-odst-dlc.exe"
       cp /src/port/packaging/update-windows.ps1   "$WIN_STAGE/bin/update.ps1"
-      # the DirectX Shader Compiler, for the launcher's Direct3D 12 shader pack build (Containerfile pins it)
+      # the DirectX Shader Compiler, used by the launcher to build the Direct3D 12 shader pack (Containerfile pins it)
       mkdir -p "$WIN_STAGE/bin/dxc"
       cp /opt/dxc-win64/*                         "$WIN_STAGE/bin/dxc/"
       chmod 0644 "$WIN_STAGE/bin/dxc/"*
