@@ -108,6 +108,7 @@
 #include "saved_games/saved_game_variant_file_types.h"
 #include "game/game_engine_base_variant.h"
 #include "networking/tools/blf_authentication_types.h"
+#include "saved_games/saved_game_files_blf_variant.h"
 #include "game/game_options.h"
 #include "cseries/crt_xdk.h"
 #include "cseries/cseries.h"
@@ -738,6 +739,215 @@ const char *saved_game_filename_extension_by_game_file_type(e_saved_game_file_ty
 }
 
 struct s_file_reference;
+
+#ifdef HALO3_64BIT
+// Saved content imported from an Xbox 360 is big-endian. The readers of this build take only native files (the
+// content header, metadata updates and copies read their chunks as they are), so a console game variant or map
+// variant is rewritten once in the host's byte order: a game variant encoded the way game_options.cpp decodes it, a
+// map variant (the same layout on both, no pointers) swapped field by field. Films, clips and screenshots are left as
+// they are (no converter for their payloads yet) and stay listed as damaged.
+template<typename t_field>
+static void saved_game_files_swap_field(t_field &field)
+{
+    unsigned char *bytes = reinterpret_cast<unsigned char *>(&field);
+    for (size_t index = 0; index < sizeof(field) / 2; ++index) {
+        unsigned char first = bytes[index];
+        bytes[index] = bytes[sizeof(field) - 1 - index];
+        bytes[sizeof(field) - 1 - index] = first;
+    }
+}
+
+static void saved_game_files_swap_header(s_blf_header *header)
+{
+    saved_game_files_swap_field(header->chunk_type);
+    saved_game_files_swap_field(header->chunk_size);
+    saved_game_files_swap_field(header->major_version);
+    saved_game_files_swap_field(header->minor_version);
+}
+
+static void saved_game_files_swap_metadata(s_saved_game_item_metadata_packed *metadata)
+{
+    saved_game_files_swap_field(metadata->unique_id);
+    for (size_t index = 0; index < sizeof(metadata->name) / sizeof(metadata->name[0]); ++index)
+        saved_game_files_swap_field(metadata->name[index]);
+    saved_game_files_swap_field(metadata->file_type);
+    saved_game_files_swap_field(metadata->author_id);
+    saved_game_files_swap_field(metadata->size_in_bytes);
+    saved_game_files_swap_field(metadata->date);
+    saved_game_files_swap_field(metadata->length_seconds);
+    saved_game_files_swap_field(metadata->campaign_id);
+    saved_game_files_swap_field(metadata->map_id);
+    saved_game_files_swap_field(metadata->game_engine_type);
+    saved_game_files_swap_field(metadata->campaign_difficulty);
+    saved_game_files_swap_field(metadata->campaign_insertion_point);
+    saved_game_files_swap_field(metadata->campaign_survival_enabled);
+    saved_game_files_swap_field(metadata->game_id);
+}
+
+static void saved_game_files_swap_point(real_point3d &point)
+{
+    saved_game_files_swap_field(point.x);
+    saved_game_files_swap_field(point.y);
+    saved_game_files_swap_field(point.z);
+}
+
+static void saved_game_files_swap_vector(real_vector3d &vector)
+{
+    saved_game_files_swap_field(vector.i);
+    saved_game_files_swap_field(vector.j);
+    saved_game_files_swap_field(vector.k);
+}
+
+// A map variant read from a console file, in place. Byte fields (flags of one byte, enums of one byte, the name
+// prefix's bytes inside wide characters aside) need nothing.
+static void saved_game_files_swap_map_variant(c_map_variant *variant)
+{
+    saved_game_files_swap_metadata(&variant->m_metadata);
+    saved_game_files_swap_field(variant->m_version);
+    saved_game_files_swap_field(variant->m_number_of_scenario_objects);
+    saved_game_files_swap_field(variant->m_number_of_variant_objects);
+    saved_game_files_swap_field(variant->m_number_of_placeable_object_quotas);
+    saved_game_files_swap_field(variant->map_id);
+    for (int index = 0; index < 6; ++index)
+        saved_game_files_swap_field(variant->m_bounds.m[index / 2][index % 2]);
+    saved_game_files_swap_field(variant->m_game_engine_subtype);
+    saved_game_files_swap_field(variant->m_maximum_budget);
+    saved_game_files_swap_field(variant->m_spent_budget);
+    saved_game_files_swap_field(variant->m_original_map_signature_hash);
+    for (size_t index = 0; index < sizeof(variant->objects) / sizeof(variant->objects[0]); ++index) {
+        s_variant_object_datum &object = variant->objects[index];
+        saved_game_files_swap_field(object.flags);
+        saved_game_files_swap_field(object.reuse_timeout);
+        saved_game_files_swap_field(object.object_index);
+        saved_game_files_swap_field(object.helper_object_index);
+        saved_game_files_swap_field(object.quota_index);
+        saved_game_files_swap_point(object.position);
+        saved_game_files_swap_vector(object.forward);
+        saved_game_files_swap_vector(object.up);
+        saved_game_files_swap_field(object.parent_object_identifier.m_unique_id);
+        saved_game_files_swap_field(object.parent_object_identifier.m_origin_bsp_index);
+        s_variant_multiplayer_object_properties_definition &properties = object.properties;
+        saved_game_files_swap_field(properties.game_engine_flags);
+        saved_game_files_swap_field(properties.boundary_width);
+        saved_game_files_swap_field(properties.boundary_box_length);
+        saved_game_files_swap_field(properties.boundary_positive_height);
+        saved_game_files_swap_field(properties.boundary_negative_height);
+    }
+    for (size_t index = 0; index < sizeof(variant->object_type_start) / sizeof(variant->object_type_start[0]); ++index)
+        saved_game_files_swap_field(variant->object_type_start[index]);
+    s_variant_quota *quotas = (s_variant_quota *)&variant->quotas;
+    for (size_t index = 0; index < 256; ++index) {
+        saved_game_files_swap_field(quotas[index].object_definition_index);
+        saved_game_files_swap_field(quotas[index].price);
+    }
+    for (size_t index = 0; index < sizeof(variant->m_simulation_indices) / sizeof(variant->m_simulation_indices[0]); ++index)
+        saved_game_files_swap_field(variant->m_simulation_indices[index]);
+}
+
+static_assert(sizeof(s_variant_object_datum) == 0x54, "map variant object layout");
+static_assert(sizeof(s_variant_quota) == 12, "map variant quota layout");
+static_assert(sizeof(((c_map_variant *)0)->quotas) == 256 * sizeof(s_variant_quota), "map variant quota count");
+
+// The big-endian game variant or map variant file in `buffer` (`size` bytes of it read) converted in place. False for
+// anything else; the buffer may then be partly converted and must not be written.
+static bool saved_game_files_convert_console_variant(char *buffer, unsigned long size)
+{
+    bool byte_swap = false;
+    long start_size = 0;
+    if (!network_blf_verify_start_of_file(buffer, (long)size, &byte_swap, &start_size) || !byte_swap)
+        return false;
+    // a game variant is decoded (from the big-endian bytes) before any chunk is converted; a map has none
+    c_game_variant variant;
+    bool valid = false;
+    const bool have_game_variant = size >= sizeof(s_blffile_game_variant) &&
+                                   ((const s_blffile_game_variant *)buffer)->copy_to_and_validate(&variant, &valid);
+
+    // every chunk must be one this converter knows, and the content header must name the payload's type
+    bool have_header = false, is_map = false, have_payload = false, have_end = false;
+    for (unsigned long offset = 0; offset + sizeof(s_blf_header) <= size && !have_end;) {
+        s_blf_header header;
+        memcpy(&header, buffer + offset, sizeof(header));
+        saved_game_files_swap_header(&header);
+        if (header.chunk_size < (long)sizeof(s_blf_header) || (unsigned long)header.chunk_size > size - offset)
+            return false;
+        char *body = buffer + offset + sizeof(s_blf_header);
+        const unsigned long body_size = (unsigned long)header.chunk_size - sizeof(s_blf_header);
+        if (header.chunk_type == '_blf' && offset == 0) {
+            if (body_size < sizeof(short))
+                return false;
+            short marker;
+            memcpy(&marker, body, sizeof(marker));
+            saved_game_files_swap_field(marker);
+            memcpy(body, &marker, sizeof(marker));
+        } else if (header.chunk_type == 'chdr' && header.major_version == 9 && !have_header) {
+            if (body_size < sizeof(s_saved_game_content_header))
+                return false;
+            s_saved_game_content_header content_header;
+            memcpy(&content_header, body, sizeof(content_header));
+            saved_game_files_swap_field(content_header.build_number);
+            saved_game_files_swap_field(content_header.scenario_slot);
+            saved_game_files_swap_metadata(&content_header.metadata);
+            const s_saved_game_item_metadata_packed &metadata = content_header.metadata;
+            is_map = metadata.file_type == _saved_game_file_type_map;
+            const bool is_game_variant = metadata.game_engine_type > 0 && metadata.game_engine_type < k_game_engine_type_count &&
+                metadata.file_type == game_engine_index_to_saved_game_file_type((e_game_engine_type)metadata.game_engine_type);
+            if ((!is_map && !is_game_variant) || !saved_game_metadata_is_valid(&metadata))
+                return false;
+            memcpy(body, &content_header, sizeof(content_header));
+            have_header = true;
+        } else if (header.chunk_type == 'mpvr' && header.major_version == 3 && have_header && !is_map && !have_payload) {
+            if (body_size != sizeof(s_blf_game_variant_payload) || !have_game_variant)
+                return false;
+            game_variant_encode_blf(body, &variant);
+            have_payload = true;
+        } else if (header.chunk_type == 'mapv' && header.major_version == 12 && have_header && is_map && !have_payload) {
+            if (body_size != sizeof(s_blf_chunk_map_variant_payload))
+                return false;
+            s_blf_chunk_map_variant_payload *payload = (s_blf_chunk_map_variant_payload *)body;
+            saved_game_files_swap_field(payload->reserved_alignment);
+            saved_game_files_swap_map_variant(&payload->map_variant);
+            have_payload = true;
+        } else if (header.chunk_type == '_eof' && header.major_version == 1) {
+            if (body_size < sizeof(long) + 1)
+                return false;
+            long total_file_size;
+            memcpy(&total_file_size, body, sizeof(total_file_size));
+            saved_game_files_swap_field(total_file_size);
+            memcpy(body, &total_file_size, sizeof(total_file_size));
+            body[sizeof(long)] = _blf_file_authentication_none; // a console hash covers the big-endian bytes
+            have_end = true;
+        } else {
+            return false; // an author chunk or anything else: not converted
+        }
+        memcpy(buffer + offset, &header, sizeof(header));
+        offset += (unsigned long)header.chunk_size;
+    }
+    return have_header && have_payload && have_end;
+}
+
+// The console game variant or map variant behind `file` rewritten in the host's byte order. True when it was
+// converted.
+static bool saved_game_files_convert_console_file(s_file_reference *file)
+{
+    bool converted = false;
+    unsigned long error, size = 0;
+    if (file_open(file, 3, &error)) {
+        const unsigned long capacity = sizeof(s_blffile_map_variant); // the larger of the two
+        char *buffer = (char *)::overlapped_malloc_tracked(capacity, (char const *)(0), 0);
+        if (buffer) {
+            memset(buffer, 0, capacity);
+            if (file_get_size(file, &size) && size <= capacity && file_set_position(file, 0, false) &&
+                file_read(file, size, true, buffer) && saved_game_files_convert_console_variant(buffer, size) &&
+                file_set_position(file, 0, false) && file_write(file, size, buffer))
+                converted = true;
+            overlapped_free(buffer);
+        }
+        file_close(file);
+    }
+    return converted;
+}
+#endif
+
 // @address 0x1e82e8 ?saved_game_read_metadata_from_file@@YA_NPAUs_file_reference@@PAUs_saved_game_item_metadata_packed@@@Z
 bool saved_game_read_metadata_from_file(s_file_reference *file, s_saved_game_item_metadata_packed *out_metadata)
 {
@@ -747,6 +957,13 @@ bool saved_game_read_metadata_from_file(s_file_reference *file, s_saved_game_ite
         success = saved_game_read_metadata_from_open_file_internal(file, out_metadata) && saved_game_metadata_is_valid(out_metadata);
         file_close(file);
     }
+#ifdef HALO3_64BIT
+    // a console game variant converted once, then read as any other
+    if (!success && saved_game_files_convert_console_file(file) && file_open(file, 1, &error)) {
+        success = saved_game_read_metadata_from_open_file_internal(file, out_metadata) && saved_game_metadata_is_valid(out_metadata);
+        file_close(file);
+    }
+#endif
     return success;
 }
 
