@@ -276,8 +276,11 @@ extern "C" bool gui_custom_bitmap_storage_load_chunk_into_widget(
             const s_custom_bitmap_chunk *chunk = (const s_custom_bitmap_chunk *)network_blf_find_chunk_in_file(
                 (const char *)manager->buffer, manager->buffer_size, 'scnd', 1, _blf_file_authentication_none, (unsigned long *)&chunk_size);
 #if !defined(_XBOX) || defined(__clang__)
-            // the chunk payload's size is big-endian file data, which a little-endian host must swap
-            const long chunk_data_size = chunk ? (long)byte_swap_long((unsigned long)chunk->size) : 0;
+            // the image's size is in the file's byte order: a console's (big-endian, as served by a file share) or
+            // this host's (a screenshot taken here, or imported from a console and converted on its first listing)
+            long chunk_data_size = chunk ? chunk->size : 0;
+            if (chunk && chunk_size - 4 != chunk_data_size)
+                chunk_data_size = (long)byte_swap_long((unsigned long)chunk->size);
             if (chunk && chunk_size - 4 == chunk_data_size &&
                 gui_custom_bitmap_widget_load_bitmap_from_buffer(widget, use_compressed_format, chunk->data, chunk_data_size, aspect_index))
 #else

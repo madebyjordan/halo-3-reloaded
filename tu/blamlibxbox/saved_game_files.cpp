@@ -38,6 +38,7 @@
 #include "interface/user_interface_text_parser.h"
 #include "main/main.h"
 #include "networking/tools/network_blf.h"
+#include "networking/tools/blf_chunk_author_types.h"
 #include "saved_games/saved_game_files.h"
 #include "saved_games/saved_game_files_operations.h"
 #include "tag_files/files.h"
@@ -744,8 +745,10 @@ struct s_file_reference;
 // Saved content imported from an Xbox 360 is big-endian. The readers of this build take only native files (the
 // content header, metadata updates and copies read their chunks as they are), so a console game variant or map
 // variant is rewritten once in the host's byte order: a game variant encoded the way game_options.cpp decodes it, a
-// map variant (the same layout on both, no pointers) swapped field by field. Films, clips and screenshots are left as
-// they are (no converter for their payloads yet) and stay listed as damaged.
+// map variant (the same layout on both, no pointers) swapped field by field, a screenshot's chunk headers and image
+// size (the JPEG itself has no byte order). Films and clips are left as they are: their header holds the console's
+// game options and their data replays the console's simulation, which this build does not reproduce, so they stay
+// listed as damaged.
 template<typename t_field>
 static void saved_game_files_swap_field(t_field &field)
 {
@@ -848,8 +851,8 @@ static_assert(sizeof(s_variant_object_datum) == 0x54, "map variant object layout
 static_assert(sizeof(s_variant_quota) == 12, "map variant quota layout");
 static_assert(sizeof(((c_map_variant *)0)->quotas) == 256 * sizeof(s_variant_quota), "map variant quota count");
 
-// The big-endian game variant or map variant file in `buffer` (`size` bytes of it read) converted in place. False for
-// anything else; the buffer may then be partly converted and must not be written.
+// The big-endian game variant, map variant or screenshot file in `buffer` (`size` bytes of it read) converted in place.
+// False for anything else; the buffer may then be partly converted and must not be written.
 static bool saved_game_files_convert_console_variant(char *buffer, unsigned long size)
 {
     bool byte_swap = false;
@@ -863,7 +866,7 @@ static bool saved_game_files_convert_console_variant(char *buffer, unsigned long
                                    ((const s_blffile_game_variant *)buffer)->copy_to_and_validate(&variant, &valid);
 
     // every chunk must be one this converter knows, and the content header must name the payload's type
-    bool have_header = false, is_map = false, have_payload = false, have_end = false;
+    bool have_header = false, is_map = false, is_shot = false, have_payload = false, have_end = false;
     for (unsigned long offset = 0; offset + sizeof(s_blf_header) <= size && !have_end;) {
         s_blf_header header;
         memcpy(&header, buffer + offset, sizeof(header));
@@ -889,13 +892,34 @@ static bool saved_game_files_convert_console_variant(char *buffer, unsigned long
             saved_game_files_swap_metadata(&content_header.metadata);
             const s_saved_game_item_metadata_packed &metadata = content_header.metadata;
             is_map = metadata.file_type == _saved_game_file_type_map;
+            is_shot = metadata.file_type == _saved_game_file_type_shot;
             const bool is_game_variant = metadata.game_engine_type > 0 && metadata.game_engine_type < k_game_engine_type_count &&
                 metadata.file_type == game_engine_index_to_saved_game_file_type((e_game_engine_type)metadata.game_engine_type);
-            if ((!is_map && !is_game_variant) || !saved_game_metadata_is_valid(&metadata))
+            if ((!is_map && !is_shot && !is_game_variant) || !saved_game_metadata_is_valid(&metadata))
                 return false;
             memcpy(body, &content_header, sizeof(content_header));
             have_header = true;
-        } else if (header.chunk_type == 'mpvr' && header.major_version == 3 && have_header && !is_map && !have_payload) {
+        } else if (header.chunk_type == 'athr' && header.major_version == 3) {
+            // the build that wrote it: text, and one 64-bit identifier
+            if (body_size < offsetof(s_blf_chunk_author_data, build_string) - sizeof(s_blf_header))
+                return false;
+            unsigned __int64 identifier;
+            char *field = body + offsetof(s_blf_chunk_author_data, build_identifier) - sizeof(s_blf_header);
+            memcpy(&identifier, field, sizeof(identifier));
+            saved_game_files_swap_field(identifier);
+            memcpy(field, &identifier, sizeof(identifier));
+        } else if (header.chunk_type == 'scnd' && header.major_version == 1 && have_header && is_shot && !have_payload) {
+            // the image's size, then the image
+            if (body_size < sizeof(long))
+                return false;
+            long image_size;
+            memcpy(&image_size, body, sizeof(image_size));
+            saved_game_files_swap_field(image_size);
+            if (image_size < 0 || (unsigned long)image_size != body_size - sizeof(long))
+                return false;
+            memcpy(body, &image_size, sizeof(image_size));
+            have_payload = true;
+        } else if (header.chunk_type == 'mpvr' && header.major_version == 3 && have_header && !is_map && !is_shot && !have_payload) {
             if (body_size != sizeof(s_blf_game_variant_payload) || !have_game_variant)
                 return false;
             game_variant_encode_blf(body, &variant);
@@ -925,22 +949,26 @@ static bool saved_game_files_convert_console_variant(char *buffer, unsigned long
     return have_header && have_payload && have_end;
 }
 
-// The console game variant or map variant behind `file` rewritten in the host's byte order. True when it was
-// converted.
+// The console game variant, map variant or screenshot behind `file` rewritten in the host's byte order. True when it
+// was converted.
 static bool saved_game_files_convert_console_file(s_file_reference *file)
 {
+    const unsigned long k_maximum_size = 8ul * 1024 * 1024; // a screenshot's JPEG is well under this
     bool converted = false;
     unsigned long error, size = 0;
     if (file_open(file, 3, &error)) {
-        const unsigned long capacity = sizeof(s_blffile_map_variant); // the larger of the two
-        char *buffer = (char *)::overlapped_malloc_tracked(capacity, (char const *)(0), 0);
-        if (buffer) {
-            memset(buffer, 0, capacity);
-            if (file_get_size(file, &size) && size <= capacity && file_set_position(file, 0, false) &&
-                file_read(file, size, true, buffer) && saved_game_files_convert_console_variant(buffer, size) &&
-                file_set_position(file, 0, false) && file_write(file, size, buffer))
-                converted = true;
-            overlapped_free(buffer);
+        if (file_get_size(file, &size) && size >= sizeof(s_blf_header) && size <= k_maximum_size) {
+            // a game variant is decoded from a whole s_blffile_game_variant: never less than that is allocated
+            const unsigned long capacity = size > sizeof(s_blffile_map_variant) ? size : sizeof(s_blffile_map_variant);
+            char *buffer = (char *)::overlapped_malloc_tracked(capacity, (char const *)(0), 0);
+            if (buffer) {
+                memset(buffer, 0, capacity);
+                if (file_set_position(file, 0, false) && file_read(file, size, true, buffer) &&
+                    saved_game_files_convert_console_variant(buffer, size) && file_set_position(file, 0, false) &&
+                    file_write(file, size, buffer))
+                    converted = true;
+                overlapped_free(buffer);
+            }
         }
         file_close(file);
     }
@@ -958,7 +986,7 @@ bool saved_game_read_metadata_from_file(s_file_reference *file, s_saved_game_ite
         file_close(file);
     }
 #ifdef HALO3_64BIT
-    // a console game variant converted once, then read as any other
+    // a console game variant, map variant or screenshot converted once, then read as any other
     if (!success && saved_game_files_convert_console_file(file) && file_open(file, 1, &error)) {
         success = saved_game_read_metadata_from_open_file_internal(file, out_metadata) && saved_game_metadata_is_valid(out_metadata);
         file_close(file);
