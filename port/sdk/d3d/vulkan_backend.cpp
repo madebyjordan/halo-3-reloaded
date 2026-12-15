@@ -185,6 +185,16 @@ extern "C" const char *vulkan_result_string(VkResult result)
     }
 }
 
+// A driver allocation that failed for lack of memory (s_gpu_stats::memory_failures): the frontend then gives back
+// what it holds but does not draw with (pipelines). Any thread (pipelines are made on workers too).
+static void note_memory_failure(s_vulkan_backend *backend, VkResult result)
+{
+    if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+        result == VK_ERROR_FRAGMENTATION || result == VK_ERROR_FRAGMENTED_POOL ||
+        result == VK_ERROR_OUT_OF_POOL_MEMORY)
+        __atomic_fetch_add(&backend->memory_failures, 1u, __ATOMIC_RELAXED);
+}
+
 static const char *device_type_name(uint32_t type)
 {
     switch (type) {
@@ -1299,6 +1309,8 @@ static VkDescriptorPool create_descriptor_pool(s_vulkan_backend *backend, bool f
         result = backend->vk.vkCreateDescriptorPool(backend->device, &create, 0, &pool);
     }
     if (result != VK_SUCCESS) {
+        // AMD reports a pool its memory cannot be found for as VK_ERROR_UNKNOWN
+        note_memory_failure(backend, result == VK_ERROR_UNKNOWN ? VK_ERROR_OUT_OF_DEVICE_MEMORY : result);
         if (backend->recording)
             backend->descriptor_pool_failed_serial = backend->frame_serial;
         if (backend->descriptor_pool_failures == 0 || backend->descriptor_pool_failures >= 1000u)
@@ -2395,6 +2407,7 @@ static VkDeviceMemory allocate_memory(s_vulkan_backend *backend, const VkMemoryR
         result = backend->vk.vkAllocateMemory(backend->device, &allocate, 0, &memory);
     }
     if (result != VK_SUCCESS) {
+        note_memory_failure(backend, result);
         vulkan_log(backend, "vulkan: vkAllocateMemory(%u bytes) failed: %s", (uint32_t)requirements.size,
                    vulkan_result_string(result));
         return VK_NULL_HANDLE;
@@ -4180,6 +4193,7 @@ static s_vulkan_pipeline *create_graphics_pipeline(s_vulkan_backend *backend, co
     if (result == VK_SUCCESS)
         __atomic_fetch_add(&backend->pipelines_created, 1u, __ATOMIC_RELAXED); // pipeline libraries: any thread
     if (result != VK_SUCCESS) {
+        note_memory_failure(backend, result);
         vulkan_log(backend, "vulkan: vkCreateGraphicsPipelines (%s, %s) failed: %s", stages[0].pName,
                    stages[stage_count - 1].stage == VK_SHADER_STAGE_FRAGMENT_BIT ? stages[stage_count - 1].pName
                                                                                   : "no fragment shader",
@@ -4319,6 +4333,7 @@ static VkPipeline create_library(s_vulkan_backend *backend, VkGraphicsPipelineCr
     const VkResult result =
         backend->vk.vkCreateGraphicsPipelines(backend->device, backend->pipeline_cache, 1, create, 0, &handle);
     if (result != VK_SUCCESS) {
+        note_memory_failure(backend, result);
         vulkan_log(backend, "vulkan: pipeline library (%s) failed: %s", what, vulkan_result_string(result));
         return VK_NULL_HANDLE;
     }
@@ -4490,6 +4505,7 @@ extern "C" VkPipeline vulkan_pipeline_link_handle(s_vulkan_backend *backend, con
     const VkResult result =
         backend->vk.vkCreateGraphicsPipelines(backend->device, backend->pipeline_cache, 1, &create, 0, &handle);
     if (result != VK_SUCCESS) {
+        note_memory_failure(backend, result);
         vulkan_log(backend, "vulkan: linking a pipeline from libraries%s failed: %s", optimize ? " (optimized)" : "",
                    vulkan_result_string(result));
         return VK_NULL_HANDLE;
@@ -4522,11 +4538,15 @@ extern "C" s_vulkan_pipeline *vulkan_pipeline_link(s_vulkan_backend *backend, co
     return pipeline;
 }
 
+// A new handle for a linked pipeline (its optimized link); VK_NULL_HANDLE releases the handle it has (the frontend
+// gives a pipeline nothing draws with back to the driver and links it again before binding it). The old handle goes
+// once the frames recorded with it are done.
 extern "C" void vulkan_pipeline_replace(s_vulkan_backend *backend, s_vulkan_pipeline *pipeline, VkPipeline handle)
 {
-    if (pipeline == 0 || handle == VK_NULL_HANDLE)
+    if (pipeline == 0 || (handle == VK_NULL_HANDLE && pipeline->pipeline == VK_NULL_HANDLE))
         return;
-    retire(backend, 0, 0, pipeline->pipeline);
+    if (pipeline->pipeline != VK_NULL_HANDLE)
+        retire(backend, 0, 0, pipeline->pipeline);
     pipeline->pipeline = handle;
 }
 
@@ -4709,6 +4729,7 @@ extern "C" VkPipeline vulkan_compute_pipeline_create_handle(s_vulkan_backend *ba
     VkResult result =
         backend->vk.vkCreateComputePipelines(backend->device, backend->pipeline_cache, 1, &create, 0, &handle);
     if (result != VK_SUCCESS) {
+        note_memory_failure(backend, result);
         vulkan_log(backend, "vulkan: vkCreateComputePipelines (%s) failed: %s", create.stage.pName,
                    vulkan_result_string(result));
         return VK_NULL_HANDLE;

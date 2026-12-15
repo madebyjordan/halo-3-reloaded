@@ -501,6 +501,7 @@ void op_get_stats(const s_gpu_backend *gpu, s_gpu_stats *out)
     out->index_buffers_skipped = b.index_buffers_skipped;
     out->barriers = b.barriers;
     out->transitions_skipped = b.transitions_skipped;
+    out->memory_failures = __atomic_load_n(&v->memory_failures, __ATOMIC_RELAXED);
 }
 
 int op_rendering(const s_gpu_backend *gpu, uint32_t *out_width, uint32_t *out_height)

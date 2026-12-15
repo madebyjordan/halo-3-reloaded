@@ -362,6 +362,8 @@ struct s_gpu_stats {
     uint32_t index_buffers, index_buffers_skipped;
     uint32_t barriers;                /* image barrier commands */
     uint32_t transitions_skipped;     /* a read-only layout to itself: no barrier needed */
+    uint32_t memory_failures;         /* driver allocations (memory, descriptor pools, pipelines) that failed for lack
+                                         of memory: the frontend gives back pipelines it does not draw with */
 };
 
 /* ---- memory, buffers ---- */
@@ -990,7 +992,9 @@ GPU_INLINE uint32_t gpu_pipeline_vertex_streams(const s_gpu_backend *gpu, const 
  * depth only), fragment output (formats, blending, samples). Any thread. A linked pipeline holds the dynamic state of
  * its s_gpu_graphics_state and sets it when bound (gpu_cmd_bind_pipeline sets the draw's state instead), so one link
  * serves every state that differs only there (gpu_graphics_state_static_key). A fast link can be linked again
- * optimized (pipeline_link_handle) and swapped in (pipeline_replace: the old handle goes once the frame is done). */
+ * optimized (pipeline_link_handle) and swapped in (pipeline_replace: the old handle goes once the frame is done).
+ * pipeline_replace with GPU_NULL_HANDLE releases a linked pipeline's handle (driver memory short): it must not be
+ * bound until a new handle (pipeline_link_handle) replaces it. */
 GPU_INLINE gpu_pipeline_handle gpu_pipeline_library_vertex_input(s_gpu_backend *gpu, const struct s_gpu_graphics_state *state,
                                                                  uint32_t patch_control_points)
 { return gpu->ops->pipeline_library_vertex_input(gpu, state, patch_control_points); }

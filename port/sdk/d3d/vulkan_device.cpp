@@ -558,6 +558,7 @@ void xenos_shutdown();
 void prewarm_start();
 void prewarm_stop();
 void prewarm_frame();
+void xe_memory_trim();
 void xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames);
 void xe_prewarm_shader(uint32_t xenos);
 void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, uint32_t start, uint32_t count, int base_vertex,
@@ -9886,8 +9887,10 @@ void PORT_MS_ABI port_vk_present(const void *front_buffer)
     g_resolve_dump_index = 0;
     g_resolve_sequence = 0;
     __atomic_add_fetch(&g_presented, 1u, __ATOMIC_RELEASE);
-    if (g_xenos)
+    if (g_xenos) {
         prewarm_frame(); // optimized pipelines from the workers swapped in
+        xe_memory_trim(); // driver memory ran out: pipelines nothing draws with given back
+    }
     pipeline_cache_present();
     evict_stale_gpu_resources();
     g_frame_resolve_count = 0;
@@ -11285,7 +11288,10 @@ struct s_xe_pipeline_entry {
     s_xe_pipeline_key key;
     uint32_t hash;
     uint32_t next; // hash collision chain, index + 1 (0: end)
-    s_gpu_pipeline *pipeline; // NULL: creation failed (not retried)
+    s_gpu_pipeline *pipeline; // NULL: creation failed (tried again once xe_memory_trim gave memory back)
+    uint32_t used_frame;      // g_presented when a draw last used it
+    uint32_t trims;           // g_xe_trims when it was made or last tried again
+    uint32_t released;        // its handle was given back (xe_memory_trim): linked again before it is bound
 };
 
 // A vertex buffer's raw guest bytes in a device buffer (by its D3DVertexBuffer, as long as the game does not rewrite
@@ -11359,6 +11365,8 @@ s_map g_xe_pipeline_index;
 // The entry of the last pipeline xe_pipeline returned (index + 1, 0: none): consecutive draws of one material ask for
 // the same pipeline, which a compare with its key finds without hashing the key again.
 uint32_t g_xe_last_entry;
+// xe_memory_trim: how often it gave driver memory back, the memory failures it has seen, and the frame it last ran
+uint32_t g_xe_trims, g_xe_memory_failures_seen, g_xe_last_trim_frame;
 
 // FNV-1a over 32-bit words (from `seed`), each step mixed down and the result finalized (murmur3's fmix32), so that
 // fields differing only in their high bits (floats) still spread over the map's slots: per draw, a quarter of the
@@ -11513,6 +11521,7 @@ struct s_xe_pipeline_fast_cache {
     uint32_t dynamic_gen, scale, pass_epoch;
     s_xe_static_state static_state;
     s_gpu_pipeline *pipeline;
+    uint32_t entry; // its g_xe_pipelines entry, index + 1 (0: none): marked used on every draw (xe_memory_trim)
     s_gpu_graphics_state state;
     s_gpu_fp_dynamic_state dynamic_state;
 };
@@ -14877,8 +14886,10 @@ bool xe_bind(const s_gpu_pipeline *pipeline, const s_port_vk_draw *draw, const x
 // once on the draw thread; one being compiled is waited for. HALO3_PIPELINE_ASYNC=1 skips such a draw instead (the
 // part goes to the front of the queue): no stall ever, but the first frames after a map loads miss what is not
 // compiled yet. Everything goes through the backend's pipeline cache, so pipeline_cache.bin keeps it all for the next
-// run. On Vulkan, workers replay the installed graphics keys followed by locally observed keys ahead of bulk
-// shader registration. A draw that arrives early can move its exact key to the front of the replay queue.
+// run. On Vulkan, the saved graphics keys (installed and locally observed) are built by the workers once the game has
+// registered both their shaders (xe_replay_promote): the loading map's own, not every key of every map ever played
+// (thousands of pipelines no draw of this map uses: on AMD without ReBAR their code filled the driver's CPU-visible
+// VRAM until descriptor pools and pipelines failed). A draw that arrives early moves its exact key to the front.
 enum e_xe_part {
     k_xe_part_vertex_input,
     k_xe_part_pre_rasterization,
@@ -15490,8 +15501,7 @@ void xe_prewarm_shader(uint32_t xenos)
     s_shader_pack_xenos meta;
     if (g_prewarm.monitor == 0 || !shader_pack_get_xenos(g_pack, xenos, &meta))
         return;
-    if (!g_xe_libraries_on)
-        xe_replay_promote(xenos);
+    xe_replay_promote(xenos);
     if (meta.model == 5) // compute: few, slow to compile, and never deferred (they export memory): first
         xe_library_prewarm(xe_library(k_xe_part_compute, meta.module_index, 0, 0, 0), true);
     else if (meta.model == 4 && g_xe_libraries_on) // fragment
@@ -15753,12 +15763,12 @@ bool xe_key_cache_add(const s_xe_key_file_header &file, uint32_t size, bool seed
     return true;
 }
 
-// Without pipeline libraries: chains the replay jobs by vertex and pixel shader (xe_replay_promote). Built in
-// reverse so each chain runs in file order (saved keys are in first-use order).
+// Chains the replay jobs by vertex and pixel shader (xe_replay_promote). Built in reverse so each chain runs in file
+// order (saved keys are in first-use order).
 void xe_replay_index_shaders()
 {
     const uint32_t count = shader_pack_xenos_count(g_pack);
-    if (g_xe_libraries_on || g_xe_replay.count == 0 || count == 0)
+    if (g_xe_replay.count == 0 || count == 0)
         return;
     g_xe_replay_vs_head = (uint32_t *)calloc(count, sizeof(uint32_t));
     g_xe_replay_ps_head = (uint32_t *)calloc(count, sizeof(uint32_t));
@@ -15879,6 +15889,9 @@ void xe_key_cache_load()
     g_prewarm.key_saved = g_xe_keys.count;
     free(file);
     xe_replay_index_shaders();
+    // no walk through the whole file: a key is built once its shaders are registered (xe_replay_promote) or a draw
+    // asks for it (xe_replay_take); without the shader index (out of memory) only the latter
+    g_prewarm.replay_head = g_xe_replay.count;
 }
 
 void xe_key_cache_write(s_xe_key_file_header *file)
@@ -15955,10 +15968,9 @@ void xe_replay_prepare_scene(s_xe_replay *job)
     p.first_seeded_scene = true;
     const long long started = xe_ticks();
     prewarm_lock();
-    // without libraries the loading map's own keys (xe_replay_promote) are what its first frames draw: those, when
-    // the map has any, rather than the whole shipped list
-    const bool map_keys = !g_xe_libraries_on && p.promoted.count != 0;
-    uint32_t *const waiting = map_keys ? &p.promoted_pending : &p.seed_pending;
+    // the loading map's own keys (xe_replay_promote) are what its first frames draw (nothing else is built ahead)
+    const bool map_keys = true;
+    uint32_t *const waiting = &p.promoted_pending;
     const uint32_t pending = *waiting;
     while (*waiting != 0 && xe_ticks_ms(started, xe_ticks()) < 2000.0) {
         prewarm_unlock();
@@ -16128,6 +16140,73 @@ s_gpu_pipeline *xe_pipeline_remember(uint32_t index)
     return g_xe_pipelines.items[index].pipeline;
 }
 
+// A linked pipeline whose handle xe_memory_trim gave back: linked again from its parts (fast; the parts stay compiled),
+// and optimized again on a worker like any new link.
+bool xe_pipeline_relink(s_xe_pipeline_entry &e, uint32_t kind, const s_shader_pack_xenos *vs,
+                        const s_shader_pack_xenos *ps, uint32_t extra, const s_gpu_graphics_state &state)
+{
+    s_xe_library *parts[4];
+    xe_pipeline_parts(kind, vs->module_index, ps != 0 ? ps->module_index : SHADER_PACK_NOT_FOUND, extra, state, parts);
+    gpu_pipeline_handle libraries[4];
+    for (uint32_t i = 0; i < 4; i++) {
+        libraries[i] = xe_library_get(parts[i]);
+        if (libraries[i] == GPU_NULL_HANDLE)
+            return false;
+    }
+    gpu_pipeline_handle handle;
+    {
+        s_xe_layout_lock lock(true);
+        handle = gpu_pipeline_link_handle(g_gpu, libraries, g_xe_layout, 0u);
+    }
+    if (handle == GPU_NULL_HANDLE)
+        return false;
+    gpu_pipeline_replace(g_gpu, e.pipeline, handle);
+    if (g_prewarm.monitor != 0) {
+        prewarm_lock();
+        xe_optimize_link(e.pipeline, parts);
+        prewarm_unlock();
+    }
+    return true;
+}
+
+// An entry of the pipeline table a draw asks for again. One whose handle was given back is linked again; one whose
+// creation failed is tried again once xe_memory_trim has given memory back since (else the draw is skipped, as before).
+s_gpu_pipeline *xe_pipeline_found(uint32_t index, uint32_t kind, const s_shader_pack_xenos *vs,
+                                  const s_shader_pack_xenos *ps, uint32_t extra, const s_gpu_graphics_state &state)
+{
+    s_xe_pipeline_entry &e = g_xe_pipelines.items[index];
+    e.used_frame = g_presented;
+    if (__builtin_expect(e.pipeline != 0 && !e.released, 1))
+        return xe_pipeline_remember(index);
+    if (e.trims == g_xe_trims) { // failed again since memory was last given back: skipped until the next time
+        g_xe_last_entry = 0;
+        return 0;
+    }
+    const uint32_t trims = e.trims;
+    e.trims = g_xe_trims;
+    const long long started = pipeline_stats_begin();
+    if (e.pipeline != 0) {
+        if (!xe_pipeline_relink(e, kind, vs, ps, extra, state)) {
+            g_xe_last_entry = 0;
+            return 0;
+        }
+        e.released = 0;
+    } else {
+        bool pending = false;
+        e.pipeline = g_xe_libraries_on ? xe_pipeline_link(kind, vs, ps, extra, state, &pending)
+                                       : xe_pipeline_monolithic(kind, vs->module_index,
+                                             ps != 0 ? ps->module_index : SHADER_PACK_NOT_FOUND, extra, state);
+        if (pending)
+            e.trims = trims; // HALO3_PIPELINE_ASYNC: its parts are not compiled yet; asked again by the next draw
+        if (e.pipeline == 0) {
+            g_xe_last_entry = 0;
+            return 0;
+        }
+    }
+    pipeline_stats_end(started);
+    return xe_pipeline_remember(index);
+}
+
 s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const s_shader_pack_xenos *ps,
                             uint32_t extra, const s_gpu_graphics_state &state)
 {
@@ -16149,7 +16228,7 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
         const auto &last = g_xe_pipelines.items[g_xe_last_entry - 1u];
         if (last.key.vertex == key.vertex && last.key.pixel == key.pixel && last.key.kind == kind &&
             last.key.extra == extra && !memcmp(&last.key.state, &key.state, sizeof(key.state)))
-            return last.pipeline;
+            return xe_pipeline_found(g_xe_last_entry - 1u, kind, vs, ps, extra, state);
     }
     uint32_t hash = xe_hash_words(&key, sizeof(key));
     hash = hash != 0 ? hash : 1u;
@@ -16158,7 +16237,7 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
         for (uint32_t i = head; i != 0; i = g_xe_pipelines.items[i - 1u].next) {
             const s_xe_pipeline_entry &e = g_xe_pipelines.items[i - 1u];
             if (memcmp(&e.key, &key, sizeof(key)) == 0)
-                return xe_pipeline_remember(i - 1u);
+                return xe_pipeline_found(i - 1u, kind, vs, ps, extra, state);
         }
     }
     s_xe_replay *replay = g_prewarm.monitor != 0 ? xe_replay_find(key, hash) : 0;
@@ -16196,7 +16275,11 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
     if (s_xe_pipeline_entry *entry = g_xe_pipelines.push()) {
         entry->key = key;
         entry->hash = hash;
+        entry->next = 0;
         entry->pipeline = pipeline;
+        entry->used_frame = g_presented;
+        entry->trims = g_xe_trims;
+        entry->released = 0;
         made = g_xe_pipelines.count - 1u;
         if (uint32_t *slot = map_slot(&g_xe_pipeline_index, hash, true)) {
             entry->next = *slot;
@@ -16214,6 +16297,71 @@ s_gpu_pipeline *xe_pipeline(uint32_t kind, const s_shader_pack_xenos *vs, const 
         return xe_pipeline_remember(made);
     g_xe_last_entry = 0;
     return pipeline;
+}
+
+// Driver memory ran out (s_gpu_stats::memory_failures went up: a descriptor pool, a pipeline or memory could not be
+// made). Pipelines are otherwise kept for the whole session, those of every map played so far, and a driver may keep
+// their code where it keeps descriptor pools (AMD without ReBAR: the 256 MiB CPU-visible window of VRAM). So what no
+// draw uses goes back: pipelines built from saved keys that nothing drew, and the handles of linked pipelines no draw
+// used for two seconds (linked again, fast, when one asks: xe_pipeline_found). Pipelines and parts that failed are
+// then tried again. Nothing happens while the driver has the memory it needs.
+void xe_memory_trim()
+{
+    s_gpu_stats stats;
+    gpu_get_stats(g_gpu, &stats);
+    if (stats.memory_failures == g_xe_memory_failures_seen)
+        return;
+    const uint32_t now = g_presented;
+    const uint32_t rate = configured_frame_rate();
+    const uint32_t second = rate >= 30u && rate <= 1000u ? rate : 60u;
+    if (g_xe_trims != 0 && now - g_xe_last_trim_frame < second)
+        return; // one failure brings more in the same frames: once a second at most
+    g_xe_memory_failures_seen = stats.memory_failures;
+    g_xe_last_trim_frame = now;
+    uint32_t unused = 0, released = 0, parts = 0;
+    if (g_prewarm.monitor != 0) {
+        prewarm_lock();
+        for (uint32_t i = 0; i < g_xe_replay.count; i++) {
+            s_xe_replay &job = g_xe_replay.items[i];
+            // built by a worker, never taken by a draw: never bound, so destroyed at once; a draw that needs it
+            // later makes it as if the key was not saved (xe_replay_take returns none)
+            if (job.status == k_xe_replay_done && job.pipeline != 0) {
+                gpu_pipeline_destroy(g_gpu, job.pipeline);
+                job.pipeline = 0;
+                unused++;
+            }
+        }
+        for (uint32_t i = 0; i < g_xe_libraries.count; i++) {
+            s_xe_library *library = g_xe_libraries.items[i];
+            if (__atomic_load_n(&library->status, __ATOMIC_ACQUIRE) == k_xe_library_failed) {
+                library->handle = GPU_NULL_HANDLE;
+                __atomic_store_n(&library->status, (uint32_t)k_xe_library_new, __ATOMIC_RELEASE);
+                parts++;
+            }
+        }
+        prewarm_unlock();
+    }
+    if (g_xe_libraries_on && g_xe_fast_link) { // a released link comes back with a fast link
+        for (uint32_t i = 0; i < g_xe_pipelines.count; i++) {
+            s_xe_pipeline_entry &e = g_xe_pipelines.items[i];
+            if (e.pipeline != 0 && !e.released && now - e.used_frame > 2u * second) {
+                gpu_pipeline_replace(g_gpu, e.pipeline, GPU_NULL_HANDLE);
+                e.released = 1;
+                released++;
+            }
+        }
+    }
+    // the draws' pipeline caches may hold a released one: they ask xe_pipeline again
+    memset(g_xe_pipe_fast, 0, sizeof(g_xe_pipe_fast));
+    g_xe_last_entry = 0;
+    if (++g_xe_trims == 0)
+        g_xe_trims = 1;
+    char text[200];
+    snprintf(text, sizeof(text),
+             "driver memory ran out: gave back %u saved-key pipelines no draw used and %u idle pipelines (of %u); "
+             "failed pipelines and %u failed parts are tried again\n",
+             unused, released, g_xe_pipelines.count, parts);
+    device_log_text(text);
 }
 
 // The full shader-facing bounds only limit *where* a kernel may access memory. Track its actual addressing
@@ -16628,8 +16776,11 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
     const bool same_pass = cache.pass_epoch == g_pass_format_epoch;
     const bool same_identity = cache.pipeline && cache.live == &live && cache.topology == topology &&
                                cache.restart == (uint32_t)restart && cache.slots == slots;
-    if (same_identity && same_draw && same_pass && cache.scale == scale)
+    if (same_identity && same_draw && same_pass && cache.scale == scale) {
+        if (cache.entry - 1u < g_xe_pipelines.count)
+            g_xe_pipelines.items[cache.entry - 1u].used_frame = g_presented;
         return true;
+    }
 
     const s_xe_static_state key = xe_static_state(draw->state, ps, slots);
     if (same_identity && cache.static_state == key) {
@@ -16646,12 +16797,14 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
                 if (__builtin_memcmp((const uint8_t *)&cache.state + first, (const uint8_t *)&state + first, bytes) != 0) {
                     __builtin_memcpy((uint8_t *)&cache.state + first, (const uint8_t *)&state + first, bytes);
                     cache.pipeline = xe_pipeline(live.kind, vs, ps, live.extra, cache.state);
+                    cache.entry = cache.pipeline != 0 ? g_xe_last_entry : 0u;
                 }
             }
         }
     } else {
         xe_state(draw, topology, restart, ps, slots, &cache.state);
         cache.pipeline = xe_pipeline(live.kind, vs, ps, live.extra, cache.state);
+        cache.entry = cache.pipeline != 0 ? g_xe_last_entry : 0u;
         if (cache.pipeline && g_vk && gpu_fp_pipeline_is_dynamic(cache.pipeline))
             gpu_fp_translate_dynamic_state(&cache.state, &cache.dynamic_state);
         cache.static_state = key;
@@ -16663,6 +16816,8 @@ bool xe_graphics_pipeline(s_xe_pipeline_fast_cache &cache, const s_xe_rows_memo 
     cache.dynamic_gen = draw->state_gen;
     cache.scale = scale;
     cache.pass_epoch = g_pass_format_epoch;
+    if (cache.entry - 1u < g_xe_pipelines.count)
+        g_xe_pipelines.items[cache.entry - 1u].used_frame = g_presented;
     return cache.pipeline != 0;
 }
 

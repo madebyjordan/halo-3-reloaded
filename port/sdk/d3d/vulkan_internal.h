@@ -437,6 +437,7 @@ struct s_vulkan_backend {
     uint32_t descriptor_pool_failed_serial;       /* the frame_serial a vkCreateDescriptorPool failed in: no more tries
                                                      in that recording */
     uint32_t descriptor_pool_failures;            /* failures since the last log line */
+    uint32_t memory_failures;                     /* s_gpu_stats::memory_failures (atomic: workers make pipelines) */
     uint32_t submit_failures;                     /* consecutive failed frame submissions */
     /* vram_over_budget's copy of the driver's budget, queried again each frame or after 64 device-local allocations
      * (on Windows each query goes to the kernel driver); budget_added: what this backend allocated since */
