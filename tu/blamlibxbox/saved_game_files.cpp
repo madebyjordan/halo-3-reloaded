@@ -852,6 +852,8 @@ static_assert(sizeof(s_variant_quota) == 12, "map variant quota layout");
 static_assert(sizeof(((c_map_variant *)0)->quotas) == 256 * sizeof(s_variant_quota), "map variant quota count");
 
 // The big-endian game variant, map variant or screenshot file in `buffer` (`size` bytes of it read) converted in place.
+// `buffer` holds at least a whole s_blffile_game_variant, zero past `size`: a console game variant file is often
+// stored at its exact length (953 bytes, the structure's tail padding left out), shorter than the structure.
 // False for anything else; the buffer may then be partly converted and must not be written.
 static bool saved_game_files_convert_console_variant(char *buffer, unsigned long size)
 {
@@ -862,8 +864,7 @@ static bool saved_game_files_convert_console_variant(char *buffer, unsigned long
     // a game variant is decoded (from the big-endian bytes) before any chunk is converted; a map has none
     c_game_variant variant;
     bool valid = false;
-    const bool have_game_variant = size >= sizeof(s_blffile_game_variant) &&
-                                   ((const s_blffile_game_variant *)buffer)->copy_to_and_validate(&variant, &valid);
+    const bool have_game_variant = ((const s_blffile_game_variant *)buffer)->copy_to_and_validate(&variant, &valid);
 
     // every chunk must be one this converter knows, and the content header must name the payload's type
     bool have_header = false, is_map = false, is_shot = false, have_payload = false, have_end = false;
@@ -959,6 +960,7 @@ static bool saved_game_files_convert_console_file(s_file_reference *file)
     if (file_open(file, 3, &error)) {
         if (file_get_size(file, &size) && size >= sizeof(s_blf_header) && size <= k_maximum_size) {
             // a game variant is decoded from a whole s_blffile_game_variant: never less than that is allocated
+            static_assert(sizeof(s_blffile_map_variant) >= sizeof(s_blffile_game_variant), "conversion buffer size");
             const unsigned long capacity = size > sizeof(s_blffile_map_variant) ? size : sizeof(s_blffile_map_variant);
             char *buffer = (char *)::overlapped_malloc_tracked(capacity, (char const *)(0), 0);
             if (buffer) {
