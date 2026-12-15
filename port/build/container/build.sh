@@ -619,6 +619,11 @@ EOF
       cp "$wdir/shaderpack.exe"                   "$WIN_STAGE/bin/shaderpack.exe"
       cp "$wdir/extract-odst-dlc.exe"             "$WIN_STAGE/bin/extract-odst-dlc.exe"
       cp /src/port/packaging/update-windows.ps1   "$WIN_STAGE/bin/update.ps1"
+      # the DirectX Shader Compiler, for the launcher's Direct3D 12 shader pack build (Containerfile pins it)
+      mkdir -p "$WIN_STAGE/bin/dxc"
+      cp /opt/dxc-win64/*                         "$WIN_STAGE/bin/dxc/"
+      chmod 0644 "$WIN_STAGE/bin/dxc/"*
+      chmod 0755 "$WIN_STAGE/bin/dxc" "$WIN_STAGE/bin/dxc/dxc.exe"
       if [[ -f /src/port/data/pipeline_keys.bin ]]; then
         cp /src/port/data/pipeline_keys.bin       "$WIN_STAGE/bin/pipeline_keys.bin"
         chmod 0644 "$WIN_STAGE/bin/pipeline_keys.bin"

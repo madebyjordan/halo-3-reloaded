@@ -121,6 +121,7 @@ Dxil_Compile_Pool :: struct {
 	modules: []Dxil_Module,
 	next:    int,
 	done:    int,
+	last_pct: int,
 	dxc_version: string,
 	work:    string,
 }
@@ -132,7 +133,17 @@ dxil_compile_worker :: proc(pool: ^Dxil_Compile_Pool) {
 		dxil_compile_module(pool, i)
 		free_all(context.temp_allocator)
 		d := sync.atomic_add(&pool.done, 1) + 1
-		if d % 100 == 0 || d == len(pool.modules) {fmt.printf("\rshaderpack --dxil: compiled %d / %d", d, len(pool.modules))}
+		if opts.progress {
+			// GUI launchers read whole lines: no carriage-return counter here
+			pct := 20 + (d * 75) / len(pool.modules)
+			prev := sync.atomic_load(&pool.last_pct)
+			if pct > prev {
+				if _, ok := sync.atomic_compare_exchange_strong(&pool.last_pct, prev, pct); ok {
+					fmt.printfln("PROGRESS %d Compiling Direct3D 12 shaders (%d / %d)...", pct, d, len(pool.modules))
+					os.flush(os.stdout)
+				}
+			}
+		} else if d % 100 == 0 || d == len(pool.modules) {fmt.printf("\rshaderpack --dxil: compiled %d / %d", d, len(pool.modules))}
 	}
 }
 
@@ -216,6 +227,10 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 	t0 := time.tick_now()
 	pool := Dxil_Pool{set = mc, results = make([]Dxil_Result, n)}
 	threads: [dynamic]^thread.Thread
+	if opts.progress {
+		fmt.printfln("PROGRESS 15 Translating Direct3D 12 shaders...")
+		os.flush(os.stdout)
+	}
 	for _ in 0 ..< max(opts.jobs, 1) {append(&threads, thread.create_and_start_with_poly_data(&pool, dxil_translate_worker))}
 	for th in threads {thread.join(th); thread.destroy(th)}
 	clear(&threads)
@@ -457,4 +472,8 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 	for k in keys {fmt.sbprintf(&pb, " %s %d", k, profiles[k])}
 	fmt.printfln("shaderpack --dxil: modules by profile:%s", strings.to_string(pb))
 	fmt.printfln("shaderpack --dxil: %s: %d modules (%d translated + tess VS/HS + %d rectangle-list GS + point GS + root signature), DXIL %.1f MB, %.2f MB compressed; pack %.2f MB (version %d, ABI %d)", opts.out, len(modules), translated, len(rect_masks), f64(unique_raw) / 1e6, f64(len(blob)) / 1e6, f64(len(file)) / 1e6, DXIL_PACK_VERSION, xenos.ABI_VERSION)
+	if opts.progress {
+		fmt.println("PROGRESS 100 Shader pack ready")
+		os.flush(os.stdout)
+	}
 }

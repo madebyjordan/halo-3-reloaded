@@ -50,6 +50,10 @@ ARG ODIN_SHA256=65c9f6e97d6f8a30930e151f270ce5aeaa98fe8b2ba49fe067394e2af04f7618
 ARG ZLIB_VERSION=1.3.1
 ARG ZLIB_SHA256=9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23
 
+ARG DXC_TAG=v1.9.2609
+ARG DXC_ZIP=dxc_2026_09_29.zip
+ARG DXC_SHA256=ad31b1fc8443175d204f77a611fdb3ef2ec42759bdc2f1167368de24a4a7e7f1
+
 ARG APPIMAGE_RT_TAG=20251108
 ARG APPIMAGE_RT_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
 
@@ -113,6 +117,19 @@ RUN curl -fsSL -o /tmp/odin.tar.gz \
  && rm -f /tmp/odin.tar.gz \
  && ln -sf /opt/odin/odin /usr/local/bin/odin
 
+# Pinned DirectX Shader Compiler (Windows x64 release), shipped in the Windows build as bin/dxc: the launcher builds
+# the Direct3D 12 shader pack with it when that renderer is chosen. The zip names its entries with backslashes, which
+# unzip converts and reports with exit status 1 (a warning).
+RUN curl -fsSL -o /tmp/dxc.zip \
+      "https://github.com/microsoft/DirectXShaderCompiler/releases/download/${DXC_TAG}/${DXC_ZIP}" \
+ && echo "${DXC_SHA256}  /tmp/dxc.zip" | sha256sum -c - \
+ && { unzip -q -o /tmp/dxc.zip -d /tmp/dxc || [ $? -eq 1 ]; } \
+ && mkdir -p /opt/dxc-win64 \
+ && for f in bin/x64/dxc.exe bin/x64/dxcompiler.dll bin/x64/dxil.dll LICENSE-MS.txt LICENSE-LLVM.txt LICENCE-MIT.txt; do \
+      install -m644 "/tmp/dxc/$f" /opt/dxc-win64/; \
+    done \
+ && rm -rf /tmp/dxc.zip /tmp/dxc
+
 # Pinned MinGW-w64 13.0.0 sysroots (32-bit for halo3.exe + 64-bit for Windows Odin tools)
 COPY --from=mingw-sysroot /usr/i686-w64-mingw32/sys-root/mingw /opt/mingw32
 COPY --from=mingw-sysroot /usr/x86_64-w64-mingw32/sys-root/mingw /opt/mingw64
@@ -160,6 +177,7 @@ RUN { echo "# halo3 PC port unified reproducible build image (Debian 11 glibc 2.
       flatpak --version; \
       ostree --version | head -1; \
       echo "zlib-static ${ZLIB_VERSION} sha256=${ZLIB_SHA256}"; \
+      echo "dxc ${DXC_TAG} ${DXC_ZIP} sha256=${DXC_SHA256}"; \
       echo "appimage-type2-runtime ${APPIMAGE_RT_TAG} sha256=${APPIMAGE_RT_SHA256}"; \
       echo "# packages"; \
       dpkg-query -W -f='${Package}=${Version} (${Architecture})\n' | sort; \

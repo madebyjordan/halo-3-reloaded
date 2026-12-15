@@ -1192,6 +1192,11 @@ static LRESULT CALLBACK setup_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (id >= IDM_RENDERER_BASE && id < IDM_RENDERER_BASE + RENDERER_COUNT) {
             g_cfg.renderer = id - IDM_RENDERER_BASE;
             save_launcher_prefs();
+            // Direct3D 12 has its own shaders: build them now, while the player is still in the launcher
+            if (!g_ui.busy && g_ui.ready_to_play && !g_cfg.renderer_from_env && !dxil_pack_current()) {
+                start_setup_worker();
+                return 0;
+            }
             ui_refresh();
             return 0;
         }
