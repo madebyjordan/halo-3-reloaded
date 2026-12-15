@@ -11,16 +11,19 @@
 extern "C" {
 #endif
 
+// Shared by the Linux host runtime (System V: long is 8 bytes) and the game-side bots (MS ABI: long is 4), so every
+// field is an int: one layout on both sides.
 typedef struct port_bot_stats {
     int global_valid; // the server has this bot's numbers (0: a bot that has not played yet, or not heard back yet)
-    long experience_base, experience_penalty, highest_skill;
-    long ranked_played, ranked_completed, ranked_won;
-    long unranked_played, unranked_completed, unranked_won;
-    long custom_completed, custom_won;
-    long first_played, last_played; // Unix seconds, 0 if not known
+    int experience_base, experience_penalty, highest_skill;
+    int ranked_played, ranked_completed, ranked_won;
+    int unranked_played, unranked_completed, unranked_won;
+    int custom_completed, custom_won;
+    int first_played, last_played; // Unix seconds, 0 if not known
     int playlist_valid; // the server has this bot's numbers in the playlist asked about
-    long playlist_skill, playlist_played, playlist_completed, playlist_won;
+    int playlist_skill, playlist_played, playlist_completed, playlist_won;
 } port_bot_stats;
+typedef char port_bot_stats_size[sizeof(port_bot_stats) == 19 * 4 ? 1 : -1];
 
 // Asks the server (on the Live worker, never waiting) for these bots' numbers, those in the playlist whose skill is
 // kept in the Live view playlist_view (0: none, a Custom Games lobby), and their TrueSkill rating in that playlist, kept
