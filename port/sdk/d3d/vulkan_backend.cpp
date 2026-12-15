@@ -186,13 +186,39 @@ extern "C" const char *vulkan_result_string(VkResult result)
 }
 
 // A driver allocation that failed for lack of memory (s_gpu_stats::memory_failures): the frontend then gives back
-// what it holds but does not draw with (pipelines). Any thread (pipelines are made on workers too).
+// what it holds but does not draw with (pipelines). Any thread (pipelines are made on workers too). The first one logs
+// every memory heap's size and, with VK_EXT_memory_budget, what the process uses of the driver's budget for it.
 static void note_memory_failure(s_vulkan_backend *backend, VkResult result)
 {
-    if (result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
-        result == VK_ERROR_FRAGMENTATION || result == VK_ERROR_FRAGMENTED_POOL ||
-        result == VK_ERROR_OUT_OF_POOL_MEMORY)
-        __atomic_fetch_add(&backend->memory_failures, 1u, __ATOMIC_RELAXED);
+    if (result != VK_ERROR_OUT_OF_HOST_MEMORY && result != VK_ERROR_OUT_OF_DEVICE_MEMORY &&
+        result != VK_ERROR_FRAGMENTATION && result != VK_ERROR_FRAGMENTED_POOL &&
+        result != VK_ERROR_OUT_OF_POOL_MEMORY)
+        return;
+    if (__atomic_fetch_add(&backend->memory_failures, 1u, __ATOMIC_RELAXED) != 0)
+        return;
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget = {};
+    budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    if (backend->memory_budget) {
+        VkPhysicalDeviceMemoryProperties2 query = {};
+        query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        query.pNext = &budget;
+        backend->vk.vkGetPhysicalDeviceMemoryProperties2(backend->physical_device, &query);
+    }
+    const VkPhysicalDeviceMemoryProperties &memory = backend->memory_properties;
+    for (uint32_t i = 0; i < memory.memoryHeapCount && i < VK_MAX_MEMORY_HEAPS; i++) {
+        uint32_t flags = 0;
+        for (uint32_t t = 0; t < memory.memoryTypeCount; t++)
+            if (memory.memoryTypes[t].heapIndex == i)
+                flags |= memory.memoryTypes[t].propertyFlags;
+        vulkan_log(backend, "vulkan: first driver memory failure (%s): heap %u (%s%s) %u MiB, used %u of %u MiB budget",
+                   vulkan_result_string(result), i,
+                   (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) ? "VRAM" : "system",
+                   (flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                           (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                       ? ", CPU-visible" : "",
+                   (uint32_t)(memory.memoryHeaps[i].size >> 20), (uint32_t)(budget.heapUsage[i] >> 20),
+                   (uint32_t)(budget.heapBudget[i] >> 20));
+    }
 }
 
 static const char *device_type_name(uint32_t type)

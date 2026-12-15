@@ -11365,8 +11365,12 @@ s_map g_xe_pipeline_index;
 // The entry of the last pipeline xe_pipeline returned (index + 1, 0: none): consecutive draws of one material ask for
 // the same pipeline, which a compare with its key finds without hashing the key again.
 uint32_t g_xe_last_entry;
-// xe_memory_trim: how often it gave driver memory back, the memory failures it has seen, and the frame it last ran
-uint32_t g_xe_trims, g_xe_memory_failures_seen, g_xe_last_trim_frame;
+// xe_memory_trim: how often it gave driver memory back, the memory failures it has seen, the frame it last ran, how
+// far it goes (0: pipelines idle for a minute, 1: ten seconds, 2: two), and the frame until which no pipeline is
+// optimized (an optimized link is a second copy of the pipeline's code while it is made)
+uint32_t g_xe_trims, g_xe_memory_failures_seen, g_xe_last_trim_frame, g_xe_trim_level, g_xe_optimize_hold;
+// failed pipelines tried again in the frame g_xe_retry_frame (a few a frame: a retry may compile)
+uint32_t g_xe_retry_frame, g_xe_retries;
 
 // FNV-1a over 32-bit words (from `seed`), each step mixed down and the result finalized (murmur3's fmix32), so that
 // fields differing only in their high bits (floats) still spread over the map's slots: per draw, a quarter of the
@@ -14925,6 +14929,9 @@ struct s_xe_optimize {
     s_gpu_pipeline *pipeline;
     gpu_pipeline_handle result;
 };
+// links made while xe_memory_trim holds optimization back: queued a few a frame once the hold is over (the draw
+// thread's, under the prewarm monitor)
+t_list<s_xe_optimize> g_xe_optimize_later;
 
 enum e_xe_replay_status {
     k_xe_replay_queued,
@@ -15318,6 +15325,7 @@ void prewarm_stop()
     p.queue.release();
     p.urgent.release();
     p.optimize.release();
+    g_xe_optimize_later.release();
     p.optimized.release();
     for (uint32_t i = 0; i < g_xe_libraries.count; i++) {
         gpu_pipeline_library_destroy(g_gpu, g_xe_libraries.items[i]->handle);
@@ -15532,11 +15540,15 @@ void xe_optimize_link(s_gpu_pipeline *pipeline, s_xe_library *const parts[4])
 {
     if (!g_xe_fast_link || !g_xe_optimize)
         return;
-    if (s_xe_optimize *job = g_prewarm.optimize.push()) {
+    // driver memory ran out lately (xe_memory_trim): the fast link is used meanwhile, optimized once the hold is over
+    const bool later = g_xe_optimize_hold != 0 && (int32_t)(g_xe_optimize_hold - g_presented) > 0;
+    if (s_xe_optimize *job = later ? g_xe_optimize_later.push() : g_prewarm.optimize.push()) {
         for (uint32_t i = 0; i < 4; i++)
             job->libraries[i] = parts[i]->handle;
         job->pipeline = pipeline;
-        port_gpu_monitor_broadcast(g_prewarm.monitor);
+        job->result = GPU_NULL_HANDLE;
+        if (!later)
+            port_gpu_monitor_broadcast(g_prewarm.monitor);
     }
 }
 
@@ -16182,6 +16194,19 @@ s_gpu_pipeline *xe_pipeline_found(uint32_t index, uint32_t kind, const s_shader_
         g_xe_last_entry = 0;
         return 0;
     }
+    if (e.pipeline == 0) {
+        // a failed pipeline is made from scratch (its parts may compile; without pipeline libraries the whole
+        // pipeline does): a few a frame, the rest stay skipped (as they were) until the next frames
+        if (g_xe_retry_frame != g_presented) {
+            g_xe_retry_frame = g_presented;
+            g_xe_retries = 0;
+        }
+        if (g_xe_retries >= (g_xe_libraries_on ? 8u : 1u)) {
+            g_xe_last_entry = 0;
+            return 0;
+        }
+        g_xe_retries++;
+    }
     const uint32_t trims = e.trims;
     e.trims = g_xe_trims;
     const long long started = pipeline_stats_begin();
@@ -16309,16 +16334,42 @@ void xe_memory_trim()
 {
     s_gpu_stats stats;
     gpu_get_stats(g_gpu, &stats);
+    const uint32_t now = g_presented;
+    if (g_xe_optimize_later.count != 0 && (int32_t)(g_xe_optimize_hold - now) <= 0 && g_prewarm.monitor != 0) {
+        // the hold is over: the links made meanwhile go to the workers, 16 a frame (their order kept)
+        prewarm_lock();
+        const uint32_t n = g_xe_optimize_later.count < 16u ? g_xe_optimize_later.count : 16u;
+        for (uint32_t i = 0; i < n; i++)
+            if (s_xe_optimize *job = g_prewarm.optimize.push())
+                *job = g_xe_optimize_later.items[i];
+        for (uint32_t i = n; i < g_xe_optimize_later.count; i++)
+            g_xe_optimize_later.items[i - n] = g_xe_optimize_later.items[i];
+        g_xe_optimize_later.count -= n;
+        port_gpu_monitor_broadcast(g_prewarm.monitor);
+        prewarm_unlock();
+    }
     if (stats.memory_failures == g_xe_memory_failures_seen)
         return;
-    const uint32_t now = g_presented;
     const uint32_t rate = configured_frame_rate();
     const uint32_t second = rate >= 30u && rate <= 1000u ? rate : 60u;
     if (g_xe_trims != 0 && now - g_xe_last_trim_frame < second)
         return; // one failure brings more in the same frames: once a second at most
+    // In steps: pipelines no draw used for a minute (an earlier map's) first; while failures keep coming (within ten
+    // seconds of the last time) ten seconds, then two. A quiet minute starts over from the first step. So the pipelines
+    // of what is on screen (or was a moment ago: a pause menu) stay unless nothing else is left to give back.
+    if (g_xe_trims != 0 && now - g_xe_last_trim_frame < 10u * second)
+        g_xe_trim_level = g_xe_trim_level < 2u ? g_xe_trim_level + 1u : 2u;
+    else if (g_xe_trims == 0 || now - g_xe_last_trim_frame >= 60u * second)
+        g_xe_trim_level = 0;
+    const uint32_t idle = (g_xe_trim_level == 0 ? 60u : g_xe_trim_level == 1 ? 10u : 2u) * second;
     g_xe_memory_failures_seen = stats.memory_failures;
     g_xe_last_trim_frame = now;
-    uint32_t unused = 0, released = 0, parts = 0;
+    // no optimized links for half a minute: each is a second copy of a pipeline's code while it is made (they failed
+    // first: VK_ERROR_OUT_OF_HOST_MEMORY), and a failure would bring the next trim; the fast links stay in use
+    g_xe_optimize_hold = now + 30u * second;
+    if (g_xe_optimize_hold == 0)
+        g_xe_optimize_hold = 1;
+    uint32_t unused = 0, released = 0, parts = 0, optimizations = 0;
     if (g_prewarm.monitor != 0) {
         prewarm_lock();
         for (uint32_t i = 0; i < g_xe_replay.count; i++) {
@@ -16331,6 +16382,13 @@ void xe_memory_trim()
                 unused++;
             }
         }
+        // the queued optimized links wait for the end of the hold (a worker already linking one finishes it)
+        for (uint32_t i = g_prewarm.optimize_head; i < g_prewarm.optimize.count; i++)
+            if (s_xe_optimize *job = g_xe_optimize_later.push()) {
+                *job = g_prewarm.optimize.items[i];
+                optimizations++;
+            }
+        g_prewarm.optimize_head = g_prewarm.optimize.count = 0;
         for (uint32_t i = 0; i < g_xe_libraries.count; i++) {
             s_xe_library *library = g_xe_libraries.items[i];
             if (__atomic_load_n(&library->status, __ATOMIC_ACQUIRE) == k_xe_library_failed) {
@@ -16344,7 +16402,7 @@ void xe_memory_trim()
     if (g_xe_libraries_on && g_xe_fast_link) { // a released link comes back with a fast link
         for (uint32_t i = 0; i < g_xe_pipelines.count; i++) {
             s_xe_pipeline_entry &e = g_xe_pipelines.items[i];
-            if (e.pipeline != 0 && !e.released && now - e.used_frame > 2u * second) {
+            if (e.pipeline != 0 && !e.released && now - e.used_frame > idle) {
                 gpu_pipeline_replace(g_gpu, e.pipeline, GPU_NULL_HANDLE);
                 e.released = 1;
                 released++;
@@ -16356,11 +16414,12 @@ void xe_memory_trim()
     g_xe_last_entry = 0;
     if (++g_xe_trims == 0)
         g_xe_trims = 1;
-    char text[200];
+    char text[288];
     snprintf(text, sizeof(text),
-             "driver memory ran out: gave back %u saved-key pipelines no draw used and %u idle pipelines (of %u); "
-             "failed pipelines and %u failed parts are tried again\n",
-             unused, released, g_xe_pipelines.count, parts);
+             "driver memory ran out: gave back %u saved-key pipelines no draw used and %u pipelines idle for %u s (of "
+             "%u); %u queued optimizations wait 30 s; failed pipelines and %u failed parts are tried "
+             "again\n",
+             unused, released, idle / second, g_xe_pipelines.count, optimizations, parts);
     device_log_text(text);
 }
 
