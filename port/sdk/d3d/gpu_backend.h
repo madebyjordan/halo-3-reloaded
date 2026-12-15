@@ -813,9 +813,10 @@ enum e_gpu_renderer {
     k_gpu_renderer_auto = 0,   /* the platform's default: Vulkan (Linux; Windows with Direct3D 12 when it cannot start) */
     k_gpu_renderer_vulkan = 1,
     k_gpu_renderer_d3d12 = 2,
+    k_gpu_renderer_d3d11 = 3,  /* Direct3D 11: not in this build yet (D3D11_PORT_NOTES.md); Vulkan instead, unless fallback is off */
 };
 
-/* The renderer the launch asks for: HALO3_RENDERER (auto | vulkan | d3d12; port_config fills it from halo3.ini's
+/* The renderer the launch asks for: HALO3_RENDERER (auto | vulkan | d3d12 | d3d11; port_config fills it from halo3.ini's
  * [display] renderer when the launch did not set it), auto when unset. A value it cannot take is reported and taken as
  * auto. */
 uint32_t gpu_renderer_requested(void);

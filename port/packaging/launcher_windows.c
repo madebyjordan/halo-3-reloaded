@@ -58,9 +58,10 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #define IDM_RENDERER_BASE 2210  // the Renderer box's list, in RENDERER_* order
 
 // The renderer the game is asked for (HALO3_RENDERER): auto lets the game choose (Vulkan, then what else can start).
-enum { RENDERER_AUTO, RENDERER_VULKAN, RENDERER_D3D12, RENDERER_COUNT };
-static const wchar_t *const k_renderer_values[RENDERER_COUNT] = { L"auto", L"vulkan", L"d3d12" };
-static const wchar_t *const k_renderer_labels[RENDERER_COUNT] = { L"Auto", L"Vulkan", L"Direct3D 12 (experimental)" };
+enum { RENDERER_AUTO, RENDERER_VULKAN, RENDERER_D3D12, RENDERER_D3D11, RENDERER_COUNT };
+static const wchar_t *const k_renderer_values[RENDERER_COUNT] = { L"auto", L"vulkan", L"d3d12", L"d3d11" };
+static const wchar_t *const k_renderer_labels[RENDERER_COUNT] = { L"Auto", L"Vulkan", L"Direct3D 12 (experimental)",
+                                                                    L"Direct3D 11 (experimental)" };
 
 #define WM_APP_PROGRESS (WM_APP + 1)
 #define WM_APP_DONE     (WM_APP + 2)
@@ -728,7 +729,7 @@ static void print_help(void) {
         "Graphics, Input & Multiplayer:\r\n"
         "  --res WxH               Window resolution (e.g. 1920x1080, 3840x2160)\r\n"
         "  --window-mode MODE      windowed, borderless, fullscreen\r\n"
-        "  --renderer NAME         auto, vulkan, d3d12\r\n"
+        "  --renderer NAME         auto, vulkan, d3d12, d3d11\r\n"
 #ifndef HALO3_RELEASE_BUILD
         "  --scale 1|2|3           Internal render scale (1=720p, 2=1440p, 3=4K)\r\n"
 #endif

@@ -125,7 +125,9 @@ uint32_t gpu_renderer_requested(void)
         return k_gpu_renderer_vulkan;
     if (equals_ignoring_case(text, "d3d12"))
         return k_gpu_renderer_d3d12;
-    port_write_error("renderer: HALO3_RENDERER is not auto, vulkan or d3d12; using auto\n");
+    if (equals_ignoring_case(text, "d3d11"))
+        return k_gpu_renderer_d3d11;
+    port_write_error("renderer: HALO3_RENDERER is not auto, vulkan, d3d12 or d3d11; using auto\n");
     return k_gpu_renderer_auto;
 }
 
@@ -147,6 +149,17 @@ uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds)
             return 1;
         out_kinds[1] = k_gpu_backend_d3d12;
         return 2;
+    }
+    if (request == k_gpu_renderer_d3d11) {
+        // no Direct3D 11 backend yet (D3D11_PORT_NOTES.md): said so, then Vulkan as for any renderer this build lacks
+        port_write_error("renderer: HALO3_RENDERER=d3d11 asked for, but the Direct3D 11 renderer is not finished yet");
+        if (!gpu_renderer_fallback_allowed()) {
+            port_write_error(" (HALO3_RENDERER_FALLBACK=0: no renderer)\n");
+            return 0;
+        }
+        port_write_error("; using Vulkan\n");
+        out_kinds[0] = k_gpu_backend_vulkan;
+        return 1;
     }
 #if defined(_WIN32)
     const char *why = "the Direct3D 12 renderer is not in this build";
