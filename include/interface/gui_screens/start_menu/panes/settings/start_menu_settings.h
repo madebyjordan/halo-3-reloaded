@@ -43,6 +43,7 @@ protected:
     virtual bool controller_event_should_go_to_parent(const c_controller_input_message *message) { return true; }
 #if !defined(_XBOX) || defined(__clang__)
     bool m_pc_defaults_restored;
+    bool m_pc_reset_armed; // Reset PC Defaults chosen once: choosing it again resets
 #endif
 };
 

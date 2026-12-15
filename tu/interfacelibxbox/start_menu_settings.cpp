@@ -954,6 +954,7 @@ static void start_menu_settings_add_reset_slot(c_gui_list_widget *list)
 void c_start_menu_settings::initialize_datasource()
 {
     m_pc_defaults_restored = false;
+    m_pc_reset_armed = false;
     c_gui_screen_widget::initialize_datasource();
     c_gui_list_widget *list = get_child_list_widget(_start_menu_string_start_menu_items);
     long index;
@@ -1039,12 +1040,17 @@ void c_start_menu_settings::update(unsigned long current_milliseconds)
         {
             if (m_pc_defaults_restored && hint == PORT_SETTINGS_HINT_ID + count)
                 description->set_text(L"PC defaults restored. Keyboard & Mouse has its own reset.");
+            else if (m_pc_reset_armed && hint == PORT_SETTINGS_HINT_ID + count)
+                description->set_text(L"Reset every PC option to its default? Select again to confirm, or move away to cancel.");
             else
                 description->set_text_from_string_id(this, hint);
         }
     }
     if (hint != PORT_SETTINGS_HINT_ID + count)
+    {
         m_pc_defaults_restored = false;
+        m_pc_reset_armed = false; // moving off the row cancels the reset
+    }
 #endif
 }
 
@@ -1062,7 +1068,15 @@ bool c_start_menu_settings::handle_list_item_chosen(
         long category = choice - PORT_SETTINGS_TITLE_ID;
         if (category == count)
         {
+            // the first choice only asks; the second, without leaving the row, resets
+            if (!m_pc_reset_armed || m_pc_defaults_restored)
+            {
+                m_pc_reset_armed = true;
+                m_pc_defaults_restored = false;
+                return true;
+            }
             port_settings_reset_defaults();
+            m_pc_reset_armed = false;
             m_pc_defaults_restored = true;
             return true;
         }
