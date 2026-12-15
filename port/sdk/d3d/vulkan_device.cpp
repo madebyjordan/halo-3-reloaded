@@ -15265,7 +15265,9 @@ void prewarm_start()
     g_prewarm.monitor = port_gpu_monitor_create();
     if (g_prewarm.monitor == 0)
         return;
-    if (g_gpu->caps.kind == k_gpu_backend_vulkan) {
+    // Saved pipeline keys (observed, replayed per map by the workers): Vulkan, and Direct3D 12, whose pipeline state
+    // objects are whole compiles a first draw would otherwise wait for (pso_get may run on any thread).
+    if (g_gpu->caps.kind == k_gpu_backend_vulkan || g_gpu->caps.kind == k_gpu_backend_d3d12) {
         g_xe_link_layout_monitor = port_gpu_monitor_create();
         if (g_xe_link_layout_monitor != 0)
             xe_key_cache_load();
@@ -15846,8 +15848,13 @@ void xe_replay_promote(uint32_t xenos)
 void xe_key_cache_load()
 {
     g_xe_key_pack = xe_key_pack_signature();
+    // Direct3D 12 keeps its own list: its pack's signature differs, so a shared file would be thrown away by
+    // whichever renderer ran last.
+    const bool d3d12 = g_gpu->caps.kind == k_gpu_backend_d3d12;
     if (g_xe_abi6)
         snprintf(g_xe_key_file, sizeof(g_xe_key_file), "pipeline_keys.abi6.%08x.bin", shader_pack_table_crc(g_pack));
+    else if (d3d12)
+        snprintf(g_xe_key_file, sizeof(g_xe_key_file), "pipeline_keys.d3d12.bin");
     else
         memcpy(g_xe_key_file, k_xe_legacy_key_file, sizeof(k_xe_legacy_key_file));
     const size_t key_name_bytes = strlen(g_xe_key_file) + 1u;
@@ -15872,8 +15879,10 @@ void xe_key_cache_load()
     if (port_host_executable_directory(exe, sizeof(exe)) &&
         strlen(exe) + 1 + key_name_bytes <= sizeof(beside_exe))
         snprintf(beside_exe, sizeof(beside_exe), "%s/%s", exe, g_xe_key_file);
-    const char *paths[] = { beside_pack, beside_exe, g_xe_abi6 ? "" : "play/pipeline_keys.bin",
-                            g_xe_abi6 ? "" : "shaders/pipeline_keys.bin", g_xe_abi6 ? "" : "port/data/pipeline_keys.bin" };
+    const bool vulkan_names = !g_xe_abi6 && !d3d12;
+    const char *paths[] = { beside_pack, beside_exe, vulkan_names ? "play/pipeline_keys.bin" : "",
+                            vulkan_names ? "shaders/pipeline_keys.bin" : "",
+                            vulkan_names ? "port/data/pipeline_keys.bin" : "" };
     for (const char *path : paths) {
         uint32_t size = 0;
         if (*path != '\0' && port_host_read_file(path, file, capacity, &size) == 0 &&
