@@ -16523,6 +16523,17 @@ void xe_memory_trim()
                 released++;
             }
         }
+    } else if (!g_xe_libraries_on && g_gpu->caps.kind == k_gpu_backend_d3d12) {
+        // whole pipeline state objects (Direct3D 12): one no draw used for that long goes (once the frames that may
+        // use it are done); a draw that needs it again makes it anew, as a failed one (xe_pipeline_found)
+        for (uint32_t i = 0; i < g_xe_pipelines.count; i++) {
+            s_xe_pipeline_entry &e = g_xe_pipelines.items[i];
+            if (e.pipeline != 0 && now - e.used_frame > idle) {
+                gpu_pipeline_destroy(g_gpu, e.pipeline);
+                e.pipeline = 0;
+                released++;
+            }
+        }
     }
     // the draws' pipeline caches may hold a released one: they ask xe_pipeline again
     memset(g_xe_pipe_fast, 0, sizeof(g_xe_pipe_fast));

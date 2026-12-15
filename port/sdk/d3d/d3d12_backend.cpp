@@ -516,6 +516,7 @@ struct s_d3d12 {
     void *library_blob;
     void *library_lock;                 // SRWLOCK
     uint32_t pipelines_created;
+    uint32_t memory_failures; // s_gpu_stats::memory_failures (atomic: workers make pipelines)
     // stats
     uint32_t view_epoch;
     s_gpu_stats stats;
@@ -598,6 +599,14 @@ enum e_report {
     k_report_layout,
     k_report_chunks,
 };
+
+// A driver allocation that failed for lack of memory (s_gpu_stats::memory_failures): the frontend then gives back the
+// pipelines no draw uses and tries the failed ones again (else their draws stay skipped). Any thread.
+void note_memory_failure(s_d3d12 *d, HRESULT result)
+{
+    if (result == E_OUTOFMEMORY)
+        __atomic_fetch_add(&d->memory_failures, 1u, __ATOMIC_RELAXED);
+}
 
 const char *hresult_text(HRESULT result)
 {
@@ -692,6 +701,7 @@ uint32_t pool_alloc(s_d3d12 *d, s_descriptor_pool *pool)
             if (page != 0)
                 pool->pages.count--;
             release(heap);
+            note_memory_failure(d, result);
             log_text(d, "d3d12: a CPU descriptor heap (type %u) could not be made: %s %08x", (uint32_t)pool->type,
                      hresult_text(result), (uint32_t)result);
             return k_none;
@@ -1256,6 +1266,7 @@ s_buffer *buffer_make(s_d3d12 *d, uint32_t size, uint32_t usage, uint32_t memory
         buffer->mapped = (uint8_t *)mapped;
     }
     if (FAILED(result)) {
+        note_memory_failure(d, result);
         log_text(d, "d3d12: a %u-byte buffer could not be made: %s %08x", size, hresult_text(result), (uint32_t)result);
         if (result == DXGI_ERROR_DEVICE_REMOVED)
             report_device_removed(d, "making a buffer");
@@ -1513,6 +1524,7 @@ s_image *image_make(s_d3d12 *d, const s_gpu_image_desc *in)
                                                                       D3D12_RESOURCE_STATE_COMMON, 0, IID_ID3D12Resource,
                                                                       (void **)&image->resource);
     if (FAILED(result)) {
+        note_memory_failure(d, result);
         log_text(d, "d3d12: a %ux%ux%u %s image (%u levels, %u layers) could not be made: %s %08x", desc.width,
                  desc.height, desc.depth, gpu_format_name(desc.format), desc.mip_levels, desc.array_layers,
                  hresult_text(result), (uint32_t)result);
@@ -2023,6 +2035,7 @@ s_pso_entry *pso_get(s_d3d12 *d, const s_pso_key &key, const void *desc)
                                                                 (const D3D12_COMPUTE_PIPELINE_STATE_DESC *)desc,
                                                                 IID_ID3D12PipelineState, (void **)&pso);
         if (FAILED(result)) {
+            note_memory_failure(d, result);
             log_text(d, "d3d12: a %s pipeline state object could not be made: %s %08x",
                      key.kind == k_pso_graphics ? "graphics" : "compute", hresult_text(result), (uint32_t)result);
             if (result == DXGI_ERROR_DEVICE_REMOVED)
@@ -4106,7 +4119,12 @@ gpu_result op_get_pipeline_cache(s_gpu_backend *gpu, void *data, size_t *size)
 uint32_t op_pipelines_created(const s_gpu_backend *gpu) { return self_of(gpu)->pipelines_created; }
 uint32_t op_frame_index(const s_gpu_backend *gpu) { return self_of(gpu)->frame_index; }
 uint32_t op_view_epoch(const s_gpu_backend *gpu) { return self_of(gpu)->view_epoch; }
-void op_get_stats(const s_gpu_backend *gpu, s_gpu_stats *out) { *out = self_of(gpu)->stats; }
+void op_get_stats(const s_gpu_backend *gpu, s_gpu_stats *out)
+{
+    const s_d3d12 *d = self_of(gpu);
+    *out = d->stats;
+    out->memory_failures = __atomic_load_n(&d->memory_failures, __ATOMIC_RELAXED);
+}
 
 int op_rendering(const s_gpu_backend *gpu, uint32_t *out_width, uint32_t *out_height)
 {
