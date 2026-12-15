@@ -15783,6 +15783,9 @@ extern "C" void cinematic_start_screen_effect_evaluate(short function_index, lon
     }
 }
 
+#if !defined(_XBOX) || defined(__clang__)
+extern "C" void port_achievement_unknown_name(long controller_index, long name);
+#endif
 namespace {
 static __forceinline long hs_function_achievement_from_name(long name)
 {
@@ -15809,6 +15812,10 @@ static __forceinline void hs_function_gamer_grant_achievement_by_name(e_controll
     long achievement = hs_function_achievement_from_name(name);
     if (achievement >= 0 && achievement < 49)
         gamer_grant_achievement(controller, (e_achievement)achievement);
+#if !defined(_XBOX) || defined(__clang__)
+    else
+        port_achievement_unknown_name(controller, name); // port/probe/extra/achievements_exit_flush.cpp
+#endif
 }
 }
 

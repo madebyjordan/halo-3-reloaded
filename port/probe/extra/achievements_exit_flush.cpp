@@ -46,3 +46,30 @@ struct s_achievements_exit_flush_registration {
 } g_achievements_exit_flush_registration;
 
 } // namespace
+
+// An achievement a script grants by a name the game's table (k_achievement_name_ids: the 49 of the disc) does not
+// have: the map packs' (Heroic, Legendary, Mythic) are in the SPA but not in this build's table, so their grants were
+// dropped without a word. Each such name is logged once, so it can be mapped to its SPA id.
+extern "C" void port_achievement_unknown_name(long controller_index, long name)
+{
+    static long logged[32];
+    static unsigned long logged_count;
+    for (unsigned long i = 0; i < logged_count; i++)
+        if (logged[i] == name)
+            return;
+    if (logged_count < sizeof(logged) / sizeof(logged[0]))
+        logged[logged_count++] = name;
+    static const char hex[] = "0123456789abcdef";
+    char text[96] = "port: achievement: unknown name 0x";
+    unsigned long at = 34;
+    for (int shift = 28; shift >= 0; shift -= 4)
+        text[at++] = hex[((unsigned long)name >> shift) & 0xf];
+    const char *tail = " granted by a script (controller ";
+    while (*tail)
+        text[at++] = *tail++;
+    text[at++] = (char)('0' + (controller_index & 3));
+    text[at++] = ')';
+    text[at++] = '\n';
+    text[at] = 0;
+    port_write_error(text);
+}
