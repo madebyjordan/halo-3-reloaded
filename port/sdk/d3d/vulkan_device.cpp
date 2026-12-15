@@ -559,7 +559,7 @@ void prewarm_start();
 void prewarm_stop();
 void prewarm_frame();
 void xe_memory_trim();
-void xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames);
+uint32_t xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames);
 void xe_prewarm_shader(uint32_t xenos);
 void xenos_draw(s_draw_geometry draw, uint64_t dirty_mask, uint32_t primitive_type, uint32_t start, uint32_t count, int base_vertex,
                 uint32_t indexed, s_shader_entry *vs_entry);
@@ -2223,6 +2223,7 @@ s_map g_query_index;
 t_list<s_buffer_entry> g_buffers;
 uint32_t g_tex_evict_cursor;
 uint32_t g_buf_evict_cursor;
+uint32_t g_evict_armed; // g_presented when the touch epoch was last bumped for evict_stale_gpu_resources (0: never)
 s_map g_buffer_index;
 s_map g_index_buffer_index; // D3DIndexBuffer -> g_buffers index (upload_indices; its own map: keys never meet vertex keys)
 t_list<s_declaration_entry> g_declarations;
@@ -9678,9 +9679,22 @@ static void evict_stale_gpu_resources()
     const uint32_t now = g_presented;
     if (now < idle_frames)
         return;
+    // Cached draw state (the vertex fetch templates, the texture slot caches) reuses buffers and images without
+    // noting their use, so idle time alone also finds resources every frame still draws. Every half idle period the
+    // touch epoch is bumped: each cached draw is rebuilt once, which notes what it uses, and only once that has settled
+    // (about two seconds) is anything evicted, until the next bump. What a draw still uses is then never idle.
+    const uint32_t settle = (rate != 0u ? rate : 120u) * 2u;
+    if (g_evict_armed == 0u || now - g_evict_armed >= idle_frames / 2u) {
+        resource_touch_changed();
+        g_evict_armed = now;
+        return;
+    }
+    if (now - g_evict_armed < settle)
+        return;
 
     constexpr uint32_t k_scan_budget = 64u;
     constexpr uint32_t k_evict_cap = 8u;
+    uint32_t buffers_evicted = 0u;
 
     if (g_textures.count != 0u) {
         if (g_tex_evict_cursor >= g_textures.count)
@@ -9715,10 +9729,14 @@ static void evict_stale_gpu_resources()
                 evicted++;
             }
         }
+        buffers_evicted += evicted;
     }
 
     if (g_xenos)
-        xenos_evict_stale_buffers(now, idle_frames);
+        buffers_evicted += xenos_evict_stale_buffers(now, idle_frames);
+    // cached draw state may still name an evicted buffer (a draw not seen since): rebuilt before its next use
+    if (buffers_evicted != 0u)
+        resource_touch_changed();
 }
 
 void PORT_MS_ABI port_vk_present(const void *front_buffer)
@@ -12202,10 +12220,10 @@ void xenos_shutdown()
     g_xenos = false;
 }
 
-void xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames)
+uint32_t xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames)
 {
     if (g_xe_buffers.count == 0u)
-        return;
+        return 0u;
     constexpr uint32_t k_scan_budget = 64u;
     constexpr uint32_t k_evict_cap = 8u;
     if (g_xe_buf_evict_cursor >= g_xe_buffers.count)
@@ -12224,6 +12242,7 @@ void xenos_evict_stale_buffers(uint32_t now, uint32_t idle_frames)
             evicted++;
         }
     }
+    return evicted;
 }
 
 // The next run of rows at or after *row and before `end`: its first row in *row, its length returned (0: none).
