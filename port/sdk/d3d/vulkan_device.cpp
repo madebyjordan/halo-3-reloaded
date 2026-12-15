@@ -2967,6 +2967,7 @@ void logical_apply_clear(s_target_entry *entry);
 uint32_t depth_sample0(uint32_t c) { return ((c & ~1u) << 1) | (c & 1u); }
 
 s_gpu_image *g_gather_scratch; // gather_depth_samples' columns, grown as needed
+s_gpu_image *g_crop_scratch;   // copy_cropped_depth's gathered columns, grown as needed
 
 // A 4x multisampled view over a logical depth target drawn by a surface of fewer samples (Halo 3 resolves scene depth
 // for the sniper rifle's scope screen and the Ghost's display through surface 5 or 6 over surface 3, and distortion
@@ -3097,10 +3098,88 @@ bool dispatch_cropped_depth(s_target_entry *owner, s_gpu_image *destination,
                                          params.width, params.height, dest_x, dest_y);
 }
 
+// dispatch_cropped_depth without the Vulkan fast path's compute shader (Direct3D 12): the same samples by depth
+// rectangle copies. Sample 0 of view column x is owner column depth_sample0(x), so the view's columns come in runs of
+// two consecutive owner columns, and over a 1x owner its rows likewise: the columns are gathered into a scratch image
+// (the owner's rows the view's rows come from), then its rows into the destination.
+bool copy_cropped_depth(s_target_entry *owner, s_gpu_image *destination, const int rect[4], uint32_t w, uint32_t h,
+                        uint32_t dest_x, uint32_t dest_y)
+{
+    const bool rows_too = owner->msaa == 0;
+    const uint32_t x0 = (uint32_t)rect[0], y0 = (uint32_t)rect[1];
+    const uint32_t row_first = rows_too ? depth_sample0(y0) : y0;
+    const uint32_t row_span = rows_too ? depth_sample0(y0 + h - 1u) + 1u - row_first : h;
+    s_gpu_image *columns_into = destination;
+    if (rows_too) {
+        s_gpu_image_desc have = {};
+        if (g_crop_scratch != 0)
+            gpu_image_get_desc(g_gpu, g_crop_scratch, &have);
+        if (g_crop_scratch == 0 || have.format != owner->host_format || have.width < w || have.height < row_span) {
+            if (g_crop_scratch != 0)
+                gpu_image_retire(g_gpu, g_crop_scratch); // copies recorded this frame may still use it
+            const bool grow = have.format == owner->host_format;
+            s_gpu_image_desc desc = {};
+            desc.view_type = k_gpu_view_2d;
+            desc.format = owner->host_format;
+            desc.width = grow && have.width > w ? have.width : w;
+            desc.height = grow && have.height > row_span ? have.height : row_span;
+            desc.depth = 1;
+            desc.mip_levels = 1;
+            desc.array_layers = 1;
+            desc.usage = k_gpu_image_transfer_src | k_gpu_image_transfer_dst;
+            g_crop_scratch = gpu_image_create(g_gpu, &desc);
+            if (g_crop_scratch == 0)
+                return false;
+        }
+        columns_into = g_crop_scratch;
+    }
+    const uint32_t most = (w > h ? w : h) + 1u;
+    s_gpu_copy_rect *rects = (s_gpu_copy_rect *)calloc(most, sizeof(s_gpu_copy_rect));
+    if (rects == 0)
+        return false;
+    end_pass();
+    uint32_t count = 0;
+    for (uint32_t x = 0; x < w;) {
+        const uint32_t column = depth_sample0(x0 + x);
+        uint32_t run = 1;
+        while (x + run < w && depth_sample0(x0 + x + run) == column + run)
+            run++;
+        s_gpu_copy_rect &r = rects[count++];
+        r.source_x = (int32_t)column;
+        r.source_y = (int32_t)row_first;
+        r.destination_x = (int32_t)(rows_too ? x : dest_x + x);
+        r.destination_y = (int32_t)(rows_too ? 0u : dest_y);
+        r.width = run;
+        r.height = row_span;
+        x += run;
+    }
+    gpu_cmd_copy_rects(g_gpu, owner->image, columns_into, rects, count);
+    if (rows_too) {
+        count = 0;
+        for (uint32_t y = 0; y < h;) {
+            const uint32_t row = depth_sample0(y0 + y) - row_first;
+            uint32_t run = 1;
+            while (y + run < h && depth_sample0(y0 + y + run) - row_first == row + run)
+                run++;
+            s_gpu_copy_rect &r = rects[count++];
+            r.source_x = 0;
+            r.source_y = (int32_t)row;
+            r.destination_x = (int32_t)dest_x;
+            r.destination_y = (int32_t)(dest_y + y);
+            r.width = w;
+            r.height = run;
+            y += run;
+        }
+        gpu_cmd_copy_rects(g_gpu, g_crop_scratch, destination, rects, count);
+    }
+    free(rects);
+    return true;
+}
+
 bool resolve_cropped_depth(s_target_entry *source, s_gpu_image *destination, const int rect[4], uint32_t dest_x,
                            uint32_t dest_y, uint32_t w, uint32_t h)
 {
-    if (g_gpu->caps.kind != k_gpu_backend_vulkan || source->msaa != 2u ||
+    if (source->msaa != 2u ||
         source->host_format != k_gpu_format_d32_sfloat_s8_uint || source->pending_clear_flags != 0 ||
         source->image == destination || rect[0] < 0 || rect[1] < 0 ||
         (uint64_t)(uint32_t)rect[0] + w != (uint32_t)rect[2] ||
@@ -3116,8 +3195,10 @@ bool resolve_cropped_depth(s_target_entry *source, s_gpu_image *destination, con
     for (const s_logical_clear &pending : g_logical_clears)
         if (pending.logical_target == source->logical_target && pending.depth && pending.serial > source->content)
             return false;
-    const s_cropped_depth_parameters params = { w, h, (uint32_t)rect[0], (uint32_t)rect[1], owner->msaa == 0 };
     // The original view still needs a full gather if it is later used as an attachment.
+    if (g_gpu->caps.kind != k_gpu_backend_vulkan) // Vulkan as before: its compute shader, or the caller's copy
+        return copy_cropped_depth(owner, destination, rect, w, h, dest_x, dest_y);
+    const s_cropped_depth_parameters params = { w, h, (uint32_t)rect[0], (uint32_t)rect[1], owner->msaa == 0 };
     return dispatch_cropped_depth(owner, destination, params, dest_x, dest_y);
 }
 #endif
@@ -6911,6 +6992,8 @@ void PORT_MS_ABI port_vulkan_device_shutdown(void)
     g_identity_lut = 0;
     gpu_image_destroy(g_gpu, g_gather_scratch);
     g_gather_scratch = 0;
+    gpu_image_destroy(g_gpu, g_crop_scratch);
+    g_crop_scratch = 0;
     if (g_lut_sampler != GPU_NULL_HANDLE)
         gpu_sampler_destroy(g_gpu, g_lut_sampler);
     g_lut_sampler = GPU_NULL_HANDLE;
@@ -7294,6 +7377,10 @@ void PORT_MS_ABI port_vk_resize_back_buffer(unsigned int width, unsigned int hei
     if (g_gather_scratch != 0) {
         gpu_image_destroy(g_gpu, g_gather_scratch);
         g_gather_scratch = 0;
+    }
+    if (g_crop_scratch != 0) {
+        gpu_image_destroy(g_gpu, g_crop_scratch);
+        g_crop_scratch = 0;
     }
     for (uint32_t i = 0; i < g_targets.count; i++) {
         if (g_targets.items[i].shell_image)
