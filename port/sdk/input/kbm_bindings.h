@@ -13,7 +13,8 @@
 //
 // Two bindings may share an input only when Halo 3 never wants both at once (port_kbm_compatible): the actions of the
 // left hand (Fire Left Weapon) exist only while dual wielding, when nothing zooms and no grenade is thrown, and Vehicle
-// Boost only in a vehicle's seat. Otherwise the menu's capture moves the input: the action that had it takes the
+// Boost only in a vehicle's seat. Zoom and Vehicle Boost may also share one (as in Halo 2 Vista): a driver's seat
+// boosts with it, anywhere else it zooms. Otherwise the menu's capture moves the input: the action that had it takes the
 // rebound action's old input in exchange, or none (port_kbm_assign).
 //
 // Everything here is plain data and pure functions: no state, no host calls (the unit tests link it alone).
@@ -191,8 +192,11 @@ unsigned long port_kbm_action_halo(int action);
 unsigned port_kbm_action_contexts(int action);
 int port_kbm_action_role(int action);
 unsigned short port_kbm_action_controller_button(int action);
-// Two actions may share an input: they never apply in the same context.
+// Two actions may share an input: they never apply in the same context, or they are Zoom and Vehicle Boost.
 int port_kbm_compatible(int a, int b);
+// Whether `action` gives up an input it shares with Zoom / Vehicle Boost in `context` (a PORT_KBM_CONTEXT_* bit): in a
+// driver's seat Vehicle Boost keeps it, elsewhere Zoom does.
+int port_kbm_shared_loser(int action, unsigned context);
 
 // ---- a set of bindings ----
 

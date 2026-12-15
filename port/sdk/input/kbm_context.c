@@ -205,8 +205,15 @@ void port_kbm_build_layout(enum e_kbm_context context, unsigned weapon_context, 
             || (context == k_kbm_scoreboard && a == PORT_KBM_SCOREBOARD);
         if (!inherit || !(port_kbm_action_contexts(a) & weapon_context))
             continue;
+        // Zoom and Vehicle Boost on one input: only the one this context wants presses it
+        const int partner = a == PORT_KBM_ZOOM ? PORT_KBM_VEHICLE_BOOST : a == PORT_KBM_VEHICLE_BOOST ? PORT_KBM_ZOOM : -1;
+        const int yields = partner >= 0 && (port_kbm_action_contexts(partner) & weapon_context) &&
+                           port_kbm_shared_loser(a, weapon_context);
         for (int i = 0; i < PORT_KBM_BINDS; ++i) {
             int code = bindings->codes[a][i];
+            if (yields && code != PORT_KBM_NONE &&
+                (bindings->codes[partner][0] == code || bindings->codes[partner][1] == code))
+                continue;
             if (code == PORT_KBM_WHEEL) {
                 bind_code(&layout[PORT_KBM_WHEEL_UP], a);
                 bind_code(&layout[PORT_KBM_WHEEL_DOWN], a);
