@@ -60,8 +60,7 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 // The renderer the game is asked for (HALO3_RENDERER): auto lets the game choose (Vulkan, then what else can start).
 enum { RENDERER_AUTO, RENDERER_VULKAN, RENDERER_D3D12, RENDERER_D3D11, RENDERER_COUNT };
 static const wchar_t *const k_renderer_values[RENDERER_COUNT] = { L"auto", L"vulkan", L"d3d12", L"d3d11" };
-static const wchar_t *const k_renderer_labels[RENDERER_COUNT] = { L"Auto", L"Vulkan", L"Direct3D 12 (experimental)",
-                                                                    L"Direct3D 11 (experimental)" };
+static const wchar_t *const k_renderer_labels[RENDERER_COUNT] = { L"Auto", L"Vulkan", L"Direct3D 12", L"Direct3D 11" };
 
 #define WM_APP_PROGRESS (WM_APP + 1)
 #define WM_APP_DONE     (WM_APP + 2)

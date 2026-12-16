@@ -454,14 +454,13 @@ static void ui_layout(void) {
     if (screen == SCREEN_READY) {
         // The Renderer box, at the left of the bottom row (the Skip box is at its right).
         wchar_t *renderer_label = g_ui.renderer_label;
-        format_wide(renderer_label, 64, L"Renderer: %ls", g_cfg.renderer_from_env ? L"set by --renderer"
-                    : g_cfg.renderer == RENDERER_D3D12 ? L"Direct3D 12"
-                    : g_cfg.renderer == RENDERER_D3D11 ? L"Direct3D 11" : k_renderer_labels[g_cfg.renderer]);
+        format_wide(renderer_label, 64, L"Renderer: %ls",
+                    g_cfg.renderer_from_env ? L"set by --renderer" : k_renderer_labels[g_cfg.renderer]);
         double rw = text_width(g_ui.font_small, renderer_label) + 36;
         Widget *box = add_widget(IDC_SEL_RENDERER, WIDGET_SELECT, UI_LEFT, UI_LINKS_Y - 12, UI_LEFT + rw,
                                  UI_LINKS_Y + 12, renderer_label,
-                                 L"Auto uses Vulkan. Direct3D 12 and Direct3D 11 are unfinished:"
-                                 L" the game uses Vulkan when they cannot start.");
+                                 L"Auto uses Vulkan. With Direct3D 12 or Direct3D 11, the game uses Vulkan when"
+                                 L" they cannot start.");
         box->passive = g_cfg.renderer_from_env;
         double w = text_width(g_ui.font_small, L"Skip this screen");
         add_widget(IDC_CHK_SKIP, WIDGET_CHECK, UI_RIGHT - w, UI_LINKS_Y - 16, UI_RIGHT, UI_LINKS_Y + 16, L"Skip this screen",
