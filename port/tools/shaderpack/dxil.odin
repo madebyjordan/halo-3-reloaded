@@ -124,6 +124,7 @@ Dxil_Compile_Pool :: struct {
 	last_pct: int,
 	dxc_version: string,
 	work:    string,
+	dxbc:    bool, // --dxbc: shader model 5.0 through D3DCompile (dxbc.odin)
 }
 
 dxil_compile_worker :: proc(pool: ^Dxil_Compile_Pool) {
@@ -139,7 +140,7 @@ dxil_compile_worker :: proc(pool: ^Dxil_Compile_Pool) {
 			prev := sync.atomic_load(&pool.last_pct)
 			if pct > prev {
 				if _, ok := sync.atomic_compare_exchange_strong(&pool.last_pct, prev, pct); ok {
-					fmt.printfln("PROGRESS %d Compiling Direct3D 12 shaders (%d / %d)...", pct, d, len(pool.modules))
+					fmt.printfln("PROGRESS %d Compiling Direct3D %s shaders (%d / %d)...", pct, pool.dxbc ? "11" : "12", d, len(pool.modules))
 					os.flush(os.stdout)
 				}
 			}
@@ -149,6 +150,10 @@ dxil_compile_worker :: proc(pool: ^Dxil_Compile_Pool) {
 
 dxil_compile_module :: proc(pool: ^Dxil_Compile_Pool, i: int) {
 	m := &pool.modules[i]
+	if pool.dxbc {
+		dxbc_compile_module(pool, i)
+		return
+	}
 	flags := DXIL_DXC_FLAGS
 	key_text := strings.concatenate({pool.dxc_version, "\x00", strings.join(flags[:], " ", context.temp_allocator), "\x00", m.profile, "\x00", m.entry, "\x00", m.text}, context.temp_allocator)
 	h := xxhash.XXH3_128(transmute([]u8)key_text)
@@ -227,8 +232,13 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 	t0 := time.tick_now()
 	pool := Dxil_Pool{set = mc, results = make([]Dxil_Result, n)}
 	threads: [dynamic]^thread.Thread
+	dxbc := opts.dxbc
+	tag := dxbc ? "--dxbc" : "--dxil"
+	if dxbc {
+		if e := dxbc_compiler_error(); e != "" {fail("%s", e)}
+	}
 	if opts.progress {
-		fmt.printfln("PROGRESS 15 Translating Direct3D 12 shaders...")
+		fmt.printfln("PROGRESS 15 Translating Direct3D %s shaders...", dxbc ? "11" : "12")
 		os.flush(os.stdout)
 	}
 	for _ in 0 ..< max(opts.jobs, 1) {append(&threads, thread.create_and_start_with_poly_data(&pool, dxil_translate_worker))}
@@ -295,8 +305,9 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 		put32(&rect_table, u32(add_module(&modules, &by_hash, text, "gs_6_0", "main", fmt.aprintf("rectangle-list GS %08x", mask))))
 	}
 	point_gs := add_module(&modules, &by_hash, xenos.hlsl_helper_point_gs(), "gs_6_0", "main", "point-sprite GS")
-	root_sig := add_module(&modules, &by_hash, xenos.hlsl_root_signature(), "rootsig_1_1", "XE_ROOT_SIGNATURE", "root signature")
-	fmt.printfln("shaderpack --dxil: %d shaders translated by both backends in %v (metadata and module grouping agree): %d translated modules + %d helpers", n, translate_time, translated, len(modules) - translated)
+	// Direct3D 11 has no root signature
+	root_sig := dxbc ? -1 : add_module(&modules, &by_hash, xenos.hlsl_root_signature(), "rootsig_1_1", "XE_ROOT_SIGNATURE", "root signature")
+	fmt.printfln("shaderpack %s: %d shaders translated by both backends in %v (metadata and module grouping agree): %d translated modules + %d helpers", tag, n, translate_time, translated, len(modules) - translated)
 	for &r in pool.results {delete(r.spirv)}
 
 	// compile
@@ -306,7 +317,7 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 		if !os.exists(d) {_ = os.make_directory_all(d)}
 		if !os.exists(d) {fail("cannot create %s", d)}
 	}
-	cpool := Dxil_Compile_Pool{modules = modules[:], work = work, dxc_version = cas_tool_version(opts.dxc)}
+	cpool := Dxil_Compile_Pool{modules = modules[:], work = work, dxbc = dxbc, dxc_version = dxbc ? "d3dcompiler_47" : cas_tool_version(opts.dxc)}
 	t1 := time.tick_now()
 	for _ in 0 ..< max(opts.jobs, 1) {append(&threads, thread.create_and_start_with_poly_data(&cpool, dxil_compile_worker))}
 	for th in threads {thread.join(th); thread.destroy(th)}
@@ -315,16 +326,16 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 	compile_time := time.tick_since(t1)
 	cfailed, cached, profiles := 0, 0, map[string]int{}
 	for &m, mi in modules {
-		if m.error == "" {m.error = dxil_check_container(&m)}
+		if m.error == "" {m.error = dxbc ? dxbc_check_container(m.code) : dxil_check_container(&m)}
 		if m.error != "" {
 			cfailed += 1
-			fmt.eprintfln("DXC FAIL module %d (%s, %s, %s/hlsl/%d.hlsl): %s", mi, m.label, m.profile, work, mi, m.error)
+			fmt.eprintfln("COMPILE FAIL module %d (%s, %s, %s/hlsl/%d.hlsl): %s", mi, m.label, m.profile, work, mi, m.error)
 			continue
 		}
 		if m.cached {cached += 1}
 		profiles[m.profile] += 1
 	}
-	fmt.printfln("shaderpack --dxil: %d / %d modules compiled clean by %s (%d from the cache) in %v on %d workers", len(modules) - cfailed, len(modules), opts.dxc, cached, compile_time, max(opts.jobs, 1))
+	fmt.printfln("shaderpack %s: %d / %d modules compiled clean by %s (%d from the cache) in %v on %d workers", tag, len(modules) - cfailed, len(modules), dxbc ? "d3dcompiler_47.dll" : opts.dxc, cached, compile_time, max(opts.jobs, 1))
 	if cfailed > 0 {fail("%d modules did not compile; no pack written", cfailed)}
 
 	// compress (zlib level 9, as version 3)
@@ -431,9 +442,9 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 	put32(&header, hash.crc32(file[DXIL_HEADER_SIZE:blob_offset]))
 	put32(&header, u32(tess_vs)); put32(&header, u32(tess_hs))
 	put32(&header, u32(len(rect_masks))); put32(&header, rect_offset)
-	put32(&header, DXIL_FORMAT)
+	put32(&header, dxbc ? DXBC_FORMAT : DXIL_FORMAT)
 	put32(&header, u32(point_gs))
-	put32(&header, u32(root_sig))
+	put32(&header, u32(root_sig)) // -1: SHADER_PACK_NOT_FOUND
 	if len(header) != DXIL_HEADER_SIZE {fail("internal: version 4 header is %d bytes", len(header))}
 	copy(file[:DXIL_HEADER_SIZE], header[:])
 	if os.write_entire_file(opts.out, file[:]) != nil {fail("cannot write %s", opts.out)}
@@ -464,14 +475,14 @@ dxil_build :: proc(mc: ^Microcode_Set, maps: int) {
 
 	stages: [2]int
 	for &s in mc.shaders {stages[min(int(s.stage), 1)] += 1}
-	fmt.printfln("shaderpack --dxil: %d maps: %d unique retail shaders (vs %d, ps %d): vertex %d, tessellation evaluation (domain) %d, fragment %d, compute %d", maps, n, stages[0], stages[1], by_model[0], by_model[2], by_model[4], by_model[5])
+	fmt.printfln("shaderpack %s: %d maps: %d unique retail shaders (vs %d, ps %d): vertex %d, tessellation evaluation (domain) %d, fragment %d, compute %d", tag, maps, n, stages[0], stages[1], by_model[0], by_model[2], by_model[4], by_model[5])
 	keys: [dynamic]string
 	for k in profiles {append(&keys, k)}
 	slice.sort(keys[:])
 	pb := strings.builder_make()
 	for k in keys {fmt.sbprintf(&pb, " %s %d", k, profiles[k])}
-	fmt.printfln("shaderpack --dxil: modules by profile:%s", strings.to_string(pb))
-	fmt.printfln("shaderpack --dxil: %s: %d modules (%d translated + tess VS/HS + %d rectangle-list GS + point GS + root signature), DXIL %.1f MB, %.2f MB compressed; pack %.2f MB (version %d, ABI %d)", opts.out, len(modules), translated, len(rect_masks), f64(unique_raw) / 1e6, f64(len(blob)) / 1e6, f64(len(file)) / 1e6, DXIL_PACK_VERSION, xenos.ABI_VERSION)
+	fmt.printfln("shaderpack %s: modules by profile:%s", tag, strings.to_string(pb))
+	fmt.printfln("shaderpack %s: %s: %d modules (%d translated + tess VS/HS + %d rectangle-list GS + point GS + root signature), DXIL %.1f MB, %.2f MB compressed; pack %.2f MB (version %d, ABI %d)", tag, opts.out, len(modules), translated, len(rect_masks), f64(unique_raw) / 1e6, f64(len(blob)) / 1e6, f64(len(file)) / 1e6, DXIL_PACK_VERSION, xenos.ABI_VERSION)
 	if opts.progress {
 		fmt.println("PROGRESS 100 Shader pack ready")
 		os.flush(os.stdout)

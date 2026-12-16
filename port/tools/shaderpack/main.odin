@@ -23,6 +23,8 @@
 //                      port/tools/xenos_spirv's HLSL backend (checked against its SPIR-V translation) and compiled to
 //                      DXIL by DXC ($DXC, default DXC_DEFAULT; default --out tmp/shaders-work/halo3_shaders_dxil.pack);
 //                      takes the --xenos options
+//     --dxbc           the same pack for Direct3D 11: the HLSL in shader model 5.0 form, compiled by d3dcompiler_47.dll
+//                      (Windows only; module format DXBC; dxbc.odin; default --out tmp/shaders-work/halo3_shaders_dxbc.pack)
 //     --dxil-work DIR  with --dxil: sources, containers, DXC logs and the compile cache (default tmp/shaders-work/dxil)
 //     --executable F   the retail executable image (PE, e.g. $HALO3_RETAIL_PE): its embedded D3D shader functions
 //                      (CreateVertexShader / CreatePixelShader) get microcode entries; the HLSL files that carry
@@ -149,6 +151,7 @@ Options :: struct {
 	xenos_no_opt: bool, // --no-opt: skip spirv-opt -O on --xenos modules
 	dxil:      bool, // --dxil: the version 4 pack, the retail microcode translated to HLSL and compiled to DXIL (dxil.odin)
 	dxil_work: string, // --dxil-work DIR
+	dxbc:      bool, // --dxbc: the Direct3D 11 pack, as --dxil compiled to shader model 5.0 DXBC (dxbc.odin)
 	out_given: bool,
 	progress:  bool, // --progress: emit "PROGRESS <0..100> <message>" lines for GUI launchers
 }
@@ -192,6 +195,7 @@ main :: proc() {
 		case "--xenos-modules": opts.xenos_modules = value(args, &i)
 		case "--no-opt": opts.xenos_no_opt = true
 		case "--dxil": opts.dxil = true
+		case "--dxbc": opts.dxil = true; opts.dxbc = true
 		case "--dxil-work": opts.dxil_work = value(args, &i)
 		case "--progress": opts.progress = true
 		case "-j":
@@ -253,8 +257,8 @@ main :: proc() {
 	if opts.xenos && opts.dxil {fail("give either --xenos or --dxil")}
 	mc.keep_code = opts.xenos || opts.dxil
 	if opts.xenos && !opts.out_given {opts.out = "tmp/shaders-work/halo3_shaders_xenos.pack"}
-	if opts.dxil && !opts.out_given {opts.out = "tmp/shaders-work/halo3_shaders_dxil.pack"}
-	if opts.dxil_work == "" {opts.dxil_work = "tmp/shaders-work/dxil"}
+	if opts.dxil && !opts.out_given {opts.out = opts.dxbc ? "tmp/shaders-work/halo3_shaders_dxbc.pack" : "tmp/shaders-work/halo3_shaders_dxil.pack"}
+	if opts.dxil_work == "" {opts.dxil_work = opts.dxbc ? "tmp/shaders-work/dxbc" : "tmp/shaders-work/dxil"}
 	start_maps := time.now()
 	for p, pi in paths {
 		if opts.progress && len(paths) > 0 {
