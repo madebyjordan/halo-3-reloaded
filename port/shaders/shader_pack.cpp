@@ -233,12 +233,12 @@ bool validate_v3(s_shader_pack *pack, uint32_t version)
         return fail("shader pack: header/file size mismatch");
     if (version == SHADER_PACK_VERSION_XENOS_DXIL) {
         const s_shader_pack_file_header_v4 *h4 = (const s_shader_pack_file_header_v4 *)pack->data;
-        if (h4->module_format != SHADER_PACK_MODULE_FORMAT_DXIL)
+        if (h4->module_format != SHADER_PACK_MODULE_FORMAT_DXIL && h4->module_format != SHADER_PACK_MODULE_FORMAT_DXBC)
             return fail("shader pack: version 4 with an unknown module format");
         if ((h4->point_gs_module != SHADER_PACK_NOT_FOUND && h4->point_gs_module >= h->module_count) ||
             (h4->root_signature_module != SHADER_PACK_NOT_FOUND && h4->root_signature_module >= h->module_count))
             return fail("shader pack: bad point geometry shader or root signature module");
-        pack->module_format = SHADER_PACK_MODULE_FORMAT_DXIL;
+        pack->module_format = h4->module_format;
         pack->point_gs_module = h4->point_gs_module;
         pack->root_signature_module = h4->root_signature_module;
     }
@@ -713,7 +713,7 @@ const uint32_t *shader_pack_module_code(s_shader_pack *pack, uint32_t module_ind
         const bool complete = rc == Z_STREAM_END && stream.total_out == m.spirv_size && stream.avail_out == 0;
         z_inflateEnd(&stream);
         // SPIR-V's magic number, or a DXBC container's "DXBC"
-        const uint32_t magic = pack->module_format == SHADER_PACK_MODULE_FORMAT_DXIL ? 0x43425844u : 0x07230203u;
+        const uint32_t magic = pack->module_format == SHADER_PACK_MODULE_FORMAT_SPIRV ? 0x07230203u : 0x43425844u;
         if (!complete || crc32((const uint8_t *)words, m.spirv_size) != m.spirv_crc32 || words[0] != magic) {
             free(words);
             fail("shader pack: corrupt module");
