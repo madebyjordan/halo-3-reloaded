@@ -42,7 +42,7 @@ If you adapt someone else's work, identify the author, link the original commit 
 
 ### Cross-ABI boundary (`PORT_MS_ABI`)
 * `tu/` and `port/sdk/*/*.cpp` (except the renderer) are compiled with the **Microsoft C++ ABI** (`x86_64-pc-windows-msvc-elf` on Linux, `x86_64-pc-windows-msvc` on Windows).
-* `port/sdk/*/*.c`, `port/data/`, and the renderer (`port/sdk/d3d/{vulkan,gpu,xenos,d3d12}_*.cpp`, `port/shaders/`) are compiled with the **native host ABI** (System V on Linux, Win64 on Windows).
+* `port/sdk/*/*.c`, `port/data/`, and the renderer (`port/sdk/d3d/{vulkan,gpu,xenos,d3d12,d3d11}_*.cpp`, `port/shaders/`) are compiled with the **native host ABI** (System V on Linux, Win64 on Windows).
 * Any host function called from `tu/` or MS-ABI SDK code **must** be annotated with `PORT_MS_ABI` in its C declaration and definition, and declared `extern "C" ... __cdecl` on the `tu/` side.
 
 ### Determinism, Networking & Bots

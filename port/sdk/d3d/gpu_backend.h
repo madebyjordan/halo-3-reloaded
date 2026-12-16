@@ -284,6 +284,7 @@ enum e_gpu_backend_kind {
     k_gpu_backend_none = 0,
     k_gpu_backend_vulkan = 1,
     k_gpu_backend_d3d12 = 2,
+    k_gpu_backend_d3d11 = 3,
 };
 
 /* Window systems a surface may be created for (instance extensions or factories are chosen at creation). The values
@@ -815,7 +816,7 @@ enum e_gpu_renderer {
     k_gpu_renderer_auto = 0,   /* the platform's default: Vulkan (Linux; Windows with Direct3D 12 when it cannot start) */
     k_gpu_renderer_vulkan = 1,
     k_gpu_renderer_d3d12 = 2,
-    k_gpu_renderer_d3d11 = 3,  /* Direct3D 11: not in this build yet (D3D11_PORT_NOTES.md); Vulkan instead, unless fallback is off */
+    k_gpu_renderer_d3d11 = 3,  /* Direct3D 11 (Windows; feature level 11_0 GPUs without Vulkan or Direct3D 12) */
 };
 
 /* The renderer the launch asks for: HALO3_RENDERER (auto | vulkan | d3d12 | d3d11; port_config fills it from halo3.ini's
@@ -825,7 +826,7 @@ uint32_t gpu_renderer_requested(void);
 /* Whether a renderer that cannot start may fall back to the other: HALO3_RENDERER_FALLBACK=0 says no (the renderer
  * then stays off with the reason logged, as when no backend can start); anything else, or unset, yes. */
 int gpu_renderer_fallback_allowed(void);
-/* The backends to try for a request, best first, in out_kinds (e_gpu_backend_kind; at most 2). A request for a backend
+/* The backends to try for a request, best first, in out_kinds (e_gpu_backend_kind; at most 3). A request for a backend
  * this build or platform does not have logs why and is replaced by the default unless fallback is off (then nothing).
  * Returns the count. */
 uint32_t gpu_backend_candidates(uint32_t request, uint32_t *out_kinds);
@@ -848,6 +849,7 @@ uint32_t gpu_cmd_gather_depth(s_gpu_backend *gpu, s_gpu_image *source, s_gpu_ima
                              s_gpu_buffer *parameters, uint32_t offset, uint32_t width, uint32_t height);
 #endif
 gpu_result d3d12_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
+gpu_result d3d11_gpu_backend_create(const struct s_gpu_backend_create_info *info, s_gpu_backend **out_backend);
 
 #ifdef __cplusplus
 }

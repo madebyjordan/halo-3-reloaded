@@ -6283,6 +6283,7 @@ void pipeline_cache_present()
 const char *module_format_name(uint32_t format)
 {
     return format == SHADER_PACK_MODULE_FORMAT_DXIL ? "DXIL"
+         : format == SHADER_PACK_MODULE_FORMAT_DXBC ? "DXBC"
          : format == SHADER_PACK_MODULE_FORMAT_SPIRV ? "SPIR-V" : "unknown";
 }
 
@@ -6548,7 +6549,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
     // the renderer first (HALO3_RENDERER, halo3.ini [display] renderer), before a window opens: the backend asked
     // for, else (unless HALO3_RENDERER_FALLBACK=0) the next that starts and takes the pack's module format. The log
     // lines until one is up carry the first one's name.
-    uint32_t kinds[2];
+    uint32_t kinds[3];
     const uint32_t kind_count = gpu_backend_candidates(gpu_renderer_requested(), kinds);
     if (kind_count == 0) {
         g_log_name = "renderer";
@@ -6744,7 +6745,7 @@ int PORT_MS_ABI port_vulkan_device_startup(unsigned int back_buffer_width, unsig
                 port_write_error(module_format_name(shader_pack_module_format(g_pack)));
                 port_write_error(" modules, this renderer takes ");
                 port_write_error(module_format_name(g_gpu->caps.shader_module_format));
-                port_write_error(" (HALO3_SHADER_PACK or HALO3_SHADER_PACK_DXIL)\n");
+                port_write_error(" (HALO3_SHADER_PACK, HALO3_SHADER_PACK_DXIL or HALO3_SHADER_PACK_DXBC)\n");
                 why = "the shader pack is for another renderer";
             } else if (abi6 && !gpu_fp_supports_xenos_abi6(vk)) {
                 why = "the device lacks ABI 6 buffer address or descriptor indexing support";
@@ -15373,7 +15374,8 @@ void prewarm_start()
         return;
     // Saved pipeline keys (observed, replayed per map by the workers): Vulkan, and Direct3D 12, whose pipeline state
     // objects are whole compiles a first draw would otherwise wait for (pso_get may run on any thread).
-    if (g_gpu->caps.kind == k_gpu_backend_vulkan || g_gpu->caps.kind == k_gpu_backend_d3d12) {
+    if (g_gpu->caps.kind == k_gpu_backend_vulkan || g_gpu->caps.kind == k_gpu_backend_d3d12 ||
+        g_gpu->caps.kind == k_gpu_backend_d3d11) {
         g_xe_link_layout_monitor = port_gpu_monitor_create();
         if (g_xe_link_layout_monitor != 0)
             xe_key_cache_load();
@@ -15957,10 +15959,13 @@ void xe_key_cache_load()
     // Direct3D 12 keeps its own list: its pack's signature differs, so a shared file would be thrown away by
     // whichever renderer ran last.
     const bool d3d12 = g_gpu->caps.kind == k_gpu_backend_d3d12;
+    const bool d3d11 = g_gpu->caps.kind == k_gpu_backend_d3d11;
     if (g_xe_abi6)
         snprintf(g_xe_key_file, sizeof(g_xe_key_file), "pipeline_keys.abi6.%08x.bin", shader_pack_table_crc(g_pack));
     else if (d3d12)
         snprintf(g_xe_key_file, sizeof(g_xe_key_file), "pipeline_keys.d3d12.bin");
+    else if (d3d11)
+        snprintf(g_xe_key_file, sizeof(g_xe_key_file), "pipeline_keys.d3d11.bin");
     else
         memcpy(g_xe_key_file, k_xe_legacy_key_file, sizeof(k_xe_legacy_key_file));
     const size_t key_name_bytes = strlen(g_xe_key_file) + 1u;
@@ -15985,7 +15990,7 @@ void xe_key_cache_load()
     if (port_host_executable_directory(exe, sizeof(exe)) &&
         strlen(exe) + 1 + key_name_bytes <= sizeof(beside_exe))
         snprintf(beside_exe, sizeof(beside_exe), "%s/%s", exe, g_xe_key_file);
-    const bool vulkan_names = !g_xe_abi6 && !d3d12;
+    const bool vulkan_names = !g_xe_abi6 && !d3d12 && !d3d11;
     const char *paths[] = { beside_pack, beside_exe, vulkan_names ? "play/pipeline_keys.bin" : "",
                             vulkan_names ? "shaders/pipeline_keys.bin" : "",
                             vulkan_names ? "port/data/pipeline_keys.bin" : "" };
@@ -16523,7 +16528,8 @@ void xe_memory_trim()
                 released++;
             }
         }
-    } else if (!g_xe_libraries_on && g_gpu->caps.kind == k_gpu_backend_d3d12) {
+    } else if (!g_xe_libraries_on &&
+               (g_gpu->caps.kind == k_gpu_backend_d3d12 || g_gpu->caps.kind == k_gpu_backend_d3d11)) {
         // whole pipeline state objects (Direct3D 12): one no draw used for that long goes (once the frames that may
         // use it are done); a draw that needs it again makes it anew, as a failed one (xe_pipeline_found)
         for (uint32_t i = 0; i < g_xe_pipelines.count; i++) {

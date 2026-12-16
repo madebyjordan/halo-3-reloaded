@@ -1052,8 +1052,12 @@ static void find_shader_pack(const char *exe_directory, const char *data_directo
     int dxil = 0;
 #if defined(_WIN32)
     static const char *const k_dxil_names[] = { "halo3_shaders_dxil.pack" };
+    static const char *const k_dxbc_names[] = { "halo3_shaders_dxbc.pack" };
     dxil = find_pack_file("HALO3_SHADER_PACK_DXIL", k_dxil_names, 1, exe_directory, data_directory,
                           "Direct3D 12 shader pack");
+    // the Direct3D 11 renderer's DXBC pack (shaderpack --dxbc): no [paths] setting, HALO3_SHADER_PACK_DXBC or found
+    dxil |= find_pack_file("HALO3_SHADER_PACK_DXBC", k_dxbc_names, 1, exe_directory, data_directory,
+                           "Direct3D 11 shader pack");
 #endif
     // The renderer handles shaders/ in the effective data directory. Keep the Vulkan path automatic here
     // so it can try halo3_shaders.abi6.pack before falling back to the managed ABI 5 pack.
@@ -1067,7 +1071,7 @@ static void find_shader_pack(const char *exe_directory, const char *data_directo
                        data_directory, "shader pack"))
         return;
     if (dxil) {
-        port_write_error("port: config: no Vulkan shader pack found (halo3_shaders_xenos.pack): Direct3D 12 only\n");
+        port_write_error("port: config: no Vulkan shader pack found (halo3_shaders_xenos.pack): Direct3D only\n");
         return;
     }
     port_write_error("port: config: no shader pack found (halo3_shaders_xenos.pack beside the executable");
