@@ -106,6 +106,7 @@ typedef struct {
     int     renderer_from_env; // HALO3_RENDERER was set before the launcher ran (--renderer, the environment)
     int     custom_shader_pack;
     int     custom_dxil_pack; // HALO3_SHADER_PACK_DXIL was set before the launcher ran: setup leaves D3D12 alone
+    int     custom_dxbc_pack; // HALO3_SHADER_PACK_DXBC was set before the launcher ran: setup leaves D3D11 alone
     int     portable_mode;
     int     reextract;
     int     rebuild_shaders;
@@ -975,6 +976,45 @@ static int dxil_pack_current(void) {
     return wcscmp(text, want) == 0 && dxil_pack_valid(pack);
 }
 
+// The Direct3D 11 renderer's pack (shaderpack --dxbc), built by setup only while Direct3D 11 is the chosen renderer:
+// data\shaders\halo3_shaders_dxbc.pack, compiled by d3dcompiler_47.dll (bin\, else the system's: Windows 8.1 and
+// later have it). Its stamp dxbc.txt works as dxil.txt.
+static int dxbc_pack_wanted(void) {
+    if (g_cfg.custom_shader_pack || g_cfg.custom_dxbc_pack) return 0;
+    if (g_cfg.renderer_from_env) {
+        wchar_t value[16];
+        DWORD len = GetEnvironmentVariableW(L"HALO3_RENDERER", value, 16);
+        return len != 0 && len < 16 && _wcsicmp(value, L"d3d11") == 0;
+    }
+    return g_cfg.renderer == RENDERER_D3D11;
+}
+
+static int dxbc_pack_valid(const wchar_t *path) {
+    FILE *f = _wfopen(path, L"rb");
+    if (!f) return 0;
+    struct s_shader_pack_file_header_v4 header;
+    int ok = fread(&header, 1, sizeof(header), f) == sizeof(header) && header.v3.magic == SHADER_PACK_MAGIC &&
+             header.v3.version == SHADER_PACK_VERSION_XENOS_DXIL && header.v3.module_count && header.v3.xenos_count &&
+             header.module_format == SHADER_PACK_MODULE_FORMAT_DXBC &&
+             _fseeki64(f, 0, SEEK_END) == 0 && _ftelli64(f) == (int64_t)header.v3.file_size;
+    fclose(f);
+    return ok;
+}
+
+// Built (or settled as failed) for this shader ABI and DLC, or not wanted at all.
+static int dxbc_pack_current(void) {
+    if (!dxbc_pack_wanted()) return 1;
+    wchar_t stamp_path[PATH_CAP], pack[PATH_CAP], text[128], want[128];
+    if (!dxil_pack_path(stamp_path, PATH_CAP, L"dxbc.txt") ||
+        !dxil_pack_path(pack, PATH_CAP, L"halo3_shaders_dxbc.pack"))
+        return 1;
+    read_small_text_file(stamp_path, text, 128);
+    dxil_pack_stamp(want, 128, 0);
+    if (wcscmp(text, want) == 0) return 1;
+    dxil_pack_stamp(want, 128, 1);
+    return wcscmp(text, want) == 0 && dxbc_pack_valid(pack);
+}
+
 static int check_setup_ready(wchar_t *reason_out, size_t reason_cap) {
     if (reason_out && reason_cap) reason_out[0] = 0;
     if (g_cfg.iso_path[0]) {
@@ -1009,6 +1049,10 @@ static int check_setup_ready(wchar_t *reason_out, size_t reason_cap) {
     }
     if (!dxil_pack_current()) {
         if (reason_out) format_wide(reason_out, reason_cap, L"The Direct3D 12 shaders need building.");
+        return 0;
+    }
+    if (!dxbc_pack_current()) {
+        if (reason_out) format_wide(reason_out, reason_cap, L"The Direct3D 11 shaders need building.");
         return 0;
     }
     return 1;
@@ -1325,7 +1369,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     size_t count = 0;
     wchar_t publish_dir[PATH_CAP], staged_dir[PATH_CAP] = {0}, backup_dir[PATH_CAP] = {0};
     wchar_t pack_manifest[PATH_CAP] = {0}, last_err[512] = {0};
-    int ok = 0, rc = 0, dxil_build_failed = 0;
+    int ok = 0, rc = 0, dxil_build_failed = 0, dxbc_build_failed = 0;
     HANDLE lock = INVALID_HANDLE_VALUE, log_file = INVALID_HANDLE_VALUE;
 
     ensure_dir_recursive(g_cfg.data_dir);
@@ -1471,6 +1515,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
 
     int vulkan_pack_built = 0;
     int want_dxil = dxil_pack_wanted();
+    int want_dxbc = dxbc_pack_wanted();
     if (!g_cfg.custom_shader_pack && (need_pe || did_odst || g_cfg.rebuild_shaders || !managed_pack_current())) {
         wchar_t pack_dir[PATH_CAP], maps[PATH_CAP], shaderpack[PATH_CAP], jobs[32], abi[8];
         parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
@@ -1497,7 +1542,8 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         int shader_start = need_extract ? 58 : (did_odst ? 40 : 5);
         ui_set_status(shader_start, 0, label, L"Reading the game's maps...");
         last_err[0] = 0;
-        rc = run_tool_with_progress(argv, log_file, shader_start, want_dxil ? shader_start + (99 - shader_start) / 3 : 99,
+        rc = run_tool_with_progress(argv, log_file, shader_start,
+                                    want_dxil || want_dxbc ? shader_start + (99 - shader_start) / 3 : 99,
                                     label, last_err, 512);
         if (setup_cancelled()) goto cancelled;
         if (rc != 0 || shader_pack_abi(output->tmp) != managed_pack_abi()) {
@@ -1518,6 +1564,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         // a Direct3D 12 pack from before this one no longer matches it (another disc, other maps)
         wchar_t dxil_stamp[PATH_CAP];
         if (!dxil_pack_path(dxil_stamp, PATH_CAP, L"dxil.txt") || !remove_setup_file(dxil_stamp)) goto staging_failed;
+        if (!dxil_pack_path(dxil_stamp, PATH_CAP, L"dxbc.txt") || !remove_setup_file(dxil_stamp)) goto staging_failed;
         vulkan_pack_built = 1;
     }
 
@@ -1570,6 +1617,49 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
         if (!write_small_text_file(stamp->tmp, stamp_text)) goto staging_failed;
     }
 
+    // The Direct3D 11 pack, when that is the chosen renderer: as the Direct3D 12 pack (its failure leaves Vulkan).
+    if (want_dxbc && (vulkan_pack_built || g_cfg.rebuild_shaders || !dxbc_pack_current())) {
+        wchar_t pack_dir[PATH_CAP], maps[PATH_CAP], shaderpack[PATH_CAP], work[PATH_CAP], jobs[32];
+        wchar_t stamp_text[128];
+        parent_dir(g_cfg.shader_pack, pack_dir, PATH_CAP);
+        ensure_dir_recursive(pack_dir);
+        SetupFile *output = &files[count++];
+        SetupFile *stamp = &files[count++];
+        if (!join_path(maps, PATH_CAP, disc, L"maps") ||
+            !join_path(shaderpack, PATH_CAP, g_cfg.bin_dir, L"shaderpack.exe") ||
+            !join_path(work, PATH_CAP, pack_dir, L"dxbc.work") ||
+            !prepare_setup_file(output, pack_dir, L"halo3_shaders_dxbc.pack") ||
+            !prepare_setup_file(stamp, pack_dir, L"dxbc.txt") ||
+            !format_wide(jobs, 32, L"%d", g_cfg.jobs))
+            goto staging_failed;
+        remove_disc_tree(work, 4);
+        const wchar_t *argv[19] = { shaderpack, L"--dxbc", L"--all", L"--progress", L"--maps-dir", maps,
+                                    L"--executable", pe, L"--out", output->tmp, L"--dxil-work", work, L"-j", jobs };
+        if (dir_exists(dlc_root)) {
+            argv[14] = L"--dlc-dir";
+            argv[15] = dlc_root;
+        }
+        const wchar_t *label = L"Building Direct3D 11 shaders";
+        int dxbc_start = vulkan_pack_built ? (need_extract ? 58 : (did_odst ? 40 : 5)) : 5;
+        if (vulkan_pack_built) dxbc_start += (99 - dxbc_start) / 3;
+        ui_set_status(dxbc_start, 0, label, L"Reading the game's maps...");
+        last_err[0] = 0;
+        rc = run_tool_with_progress(argv, log_file, dxbc_start, 99, label, last_err, 512);
+        remove_disc_tree(work, 4);
+        wchar_t manifest_tmp[PATH_CAP];
+        if (format_wide(manifest_tmp, PATH_CAP, L"%ls.tsv", output->tmp)) remove_setup_file(manifest_tmp);
+        if (format_wide(manifest_tmp, PATH_CAP, L"%ls.modules.tsv", output->tmp)) remove_setup_file(manifest_tmp);
+        if (setup_cancelled()) goto cancelled;
+        int built = rc == 0 && dxbc_pack_valid(output->tmp);
+        if (!built) {
+            remove_setup_file(output->tmp);
+            if (!write_small_text_file(output->tmp, L"")) goto staging_failed;
+            dxbc_build_failed = 1;
+        }
+        dxil_pack_stamp(stamp_text, 128, built);
+        if (!write_small_text_file(stamp->tmp, stamp_text)) goto staging_failed;
+    }
+
     if (disc_changed) {
         SetupFile *prefs = &files[count++];
         if (!prepare_setup_file(prefs, g_cfg.data_dir, L"launcher.ini") ||
@@ -1596,6 +1686,7 @@ static DWORD WINAPI setup_worker_proc(LPVOID param) {
     g_cfg.rebuild_shaders = 0;
     ui_set_status(prepare_only ? 100 : 0, 0, L"Ready to Play",
                   dxil_build_failed ? L"The Direct3D 12 shaders could not be built (setup.log has why): the game uses Vulkan."
+                  : dxbc_build_failed ? L"The Direct3D 11 shaders could not be built (setup.log has why): the game uses Vulkan."
                   : did_odst ? L"The extra maps are added." : L"");
     ok = 1;
     goto finish;
@@ -2015,6 +2106,12 @@ static int launch_game(void) {
                    dxil_pack_valid(dxil);
         SetEnvironmentVariableW(L"HALO3_SHADER_PACK_DXIL", have ? dxil : NULL);
     }
+    if (!g_cfg.custom_dxbc_pack) {
+        wchar_t dxbc[PATH_CAP];
+        int have = !g_cfg.custom_shader_pack && dxil_pack_path(dxbc, PATH_CAP, L"halo3_shaders_dxbc.pack") &&
+                   dxbc_pack_valid(dxbc);
+        SetEnvironmentVariableW(L"HALO3_SHADER_PACK_DXBC", have ? dxbc : NULL);
+    }
     if (g_cfg.profile_name[0] && !gamertag_ieq(g_cfg.profile_name, "Player 1")) {
         wchar_t wprof[64] = {0};
         MultiByteToWideChar(CP_UTF8, 0, g_cfg.profile_name, -1, wprof, 63);
@@ -2356,6 +2453,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nCmdSh
         wchar_t renderer[16];
         g_cfg.renderer_from_env = GetEnvironmentVariableW(L"HALO3_RENDERER", renderer, 16) != 0;
         g_cfg.custom_dxil_pack = GetEnvironmentVariableW(L"HALO3_SHADER_PACK_DXIL", renderer, 16) != 0;
+        g_cfg.custom_dxbc_pack = GetEnvironmentVariableW(L"HALO3_SHADER_PACK_DXBC", renderer, 16) != 0;
     }
     load_launcher_prefs();
     if (prepare_only) {
