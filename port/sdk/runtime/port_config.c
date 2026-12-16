@@ -58,7 +58,14 @@ enum { k_section_display, k_section_audio, k_section_network, k_section_paths, k
 static const char *const k_sections[k_section_count] = { "display", "audio", "network", "paths", "input", "bindings" };
 static const char *const k_window_modes[] = { "windowed", "borderless", "fullscreen", 0 };
 static const char *const k_vsync_modes[] = { "auto", "1", "0", 0 };
+#if defined(_WIN32)
 static const char *const k_renderers[] = { "auto", "vulkan", "d3d12", "d3d11", 0 };
+#define PORT_RENDERER_COMMENT "the graphics API: auto (Vulkan), vulkan, d3d12 (Direct3D 12) or d3d11 (Direct3D 11);\n" \
+                              "the game uses Vulkan when Direct3D cannot start"
+#else
+static const char *const k_renderers[] = { "auto", "vulkan", 0 }; // Direct3D is Windows only
+#define PORT_RENDERER_COMMENT "the graphics API: auto or vulkan (both Vulkan)"
+#endif
 static const char *const k_draw_distances[] = { "1", "2", "4", 0 };
 static const char *const k_anisotropies[] = { "0", "4", "8", "16", 0 };
 static const char *const k_shadow_resolutions[] = { "512", "1024", "2048", 0 };
@@ -91,8 +98,7 @@ static const config_setting k_settings[PORT_SETTING_COUNT] = {
     { k_section_display, "vsync", "HALO3_VSYNC", k_kind_choice, 1, 0, 0, k_vsync_modes, "auto",
       "vertical sync: auto (on at 30 frames a second, off above), 1 (on) or 0 (off)" },
     { k_section_display, "renderer", "HALO3_RENDERER", k_kind_choice, 0, 0, 0, k_renderers, "auto",
-      "the graphics API: auto (Vulkan), vulkan, d3d12 (Direct3D 12, Windows; Vulkan when it cannot start) or d3d11\n"
-      "(Direct3D 11, Windows: not finished yet, Vulkan is used)" },
+      PORT_RENDERER_COMMENT },
     { k_section_display, "hd_text", "HALO3_HD_TEXT", k_kind_flag, 1, 0, 0, 0, "1",
       "1: use high-resolution menu and Guide fonts where available; 0: use the original fonts" },
     { k_section_display, "draw_distance", "HALO3_DRAW_DISTANCE", k_kind_choice, 1, 0, 0, k_draw_distances, "2",

@@ -125,11 +125,18 @@ uint32_t gpu_renderer_requested(void)
         return k_gpu_renderer_auto;
     if (equals_ignoring_case(text, "vulkan"))
         return k_gpu_renderer_vulkan;
+#if defined(_WIN32)
     if (equals_ignoring_case(text, "d3d12"))
         return k_gpu_renderer_d3d12;
     if (equals_ignoring_case(text, "d3d11"))
         return k_gpu_renderer_d3d11;
     port_write_error("renderer: HALO3_RENDERER is not auto, vulkan, d3d12 or d3d11; using auto\n");
+#else
+    if (equals_ignoring_case(text, "d3d12") || equals_ignoring_case(text, "d3d11"))
+        port_write_error("renderer: Direct3D is Windows only; using Vulkan\n");
+    else
+        port_write_error("renderer: HALO3_RENDERER is not auto or vulkan; using auto\n");
+#endif
     return k_gpu_renderer_auto;
 }
 

@@ -3160,7 +3160,7 @@ static void print_help(void) {
         "Graphics, Input & Multiplayer:\n"
         "  --res WxH               Window resolution (e.g. 1920x1080, 3840x2160)\n"
         "  --window-mode MODE      windowed, borderless, fullscreen\n"
-        "  --renderer NAME         auto, vulkan, d3d12\n"
+        "  --renderer NAME         auto or vulkan\n"
 #ifndef HALO3_RELEASE_BUILD
         "  --scale 1|2|3           Internal render scale (1=720p, 2=1440p, 3=4K)\n"
 #endif
