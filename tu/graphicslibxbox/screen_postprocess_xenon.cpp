@@ -1108,6 +1108,11 @@ extern "C" void screen_postprocess_blit_player_view(const c_player_view *view)
         D3DDevice_SetRenderState_AlphaBlendEnable(c_rasterizer::get_device(), 0);
     }
     D3DDevice_SetRenderState_CullMode(c_rasterizer::get_device(), 0);
+#if !defined(_XBOX) || defined(__clang__)
+    // An active camouflage draw in the last view leaves the stencil test on. The depth-stencil surface bound here is one
+    // view's size, so the test would drop every view outside that area and leave its last picture on screen.
+    c_rasterizer::set_stencil_mode(c_rasterizer::_stencil_mode_off);
+#endif
     c_rasterizer::set_scissor_rect(0);
     c_rasterizer::set_z_buffer_mode(c_rasterizer::_z_buffer_mode_off);
     c_rasterizer::clear_sampler_textures(0xffff);
