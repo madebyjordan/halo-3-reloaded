@@ -165,6 +165,12 @@ def update_master(change):
             if status["status"] == "completed":
                 if status["conclusion"] != "success":
                     raise RuntimeError(f"README checks ended with {status['conclusion']}")
+                # Branch protection doesn't count checks from dispatched runs, so
+                # report each job that passed as a commit status.
+                for job in api(f"actions/runs/{run['workflow_run_id']}/jobs")["jobs"]:
+                    if job["conclusion"] == "success":
+                        api(f"statuses/{commit['sha']}", "POST", {
+                            "state": "success", "context": job["name"], "target_url": job["html_url"]})
                 # If master advanced, let the next refresh start from its new tip.
                 api("git/refs/heads/master", "PATCH", {"sha": commit["sha"], "force": False})
                 return

@@ -11,6 +11,7 @@ on:
 permissions:
   contents: write
   actions: write # Dispatch CI on the proposed master README commit.
+  statuses: write # Report the passed CI jobs to branch protection.
 
 concurrency:
   group: readme-downloads

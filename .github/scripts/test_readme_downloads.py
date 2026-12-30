@@ -182,16 +182,23 @@ class DownloadTests(unittest.TestCase):
                 {"object": {"sha": "base"}}, {},
                 {"commit": {"sha": "tested", "parents": [{"sha": "base"}]}},
                 {"workflow_run_id": 7, "html_url": "CI"},
-                {"status": "completed", "conclusion": result, "head_sha": head}, {}, {},
+                {"status": "completed", "conclusion": result, "head_sha": head},
+                {"jobs": [{"name": "Hygiene", "conclusion": "success", "html_url": "job"},
+                          {"name": "Optional", "conclusion": "skipped", "html_url": "skipped"}]},
+                {}, {}, {},
             ]
+            reported = call("statuses/tested", "POST",
+                            {"state": "success", "context": "Hygiene", "target_url": "job"})
             advance = call("git/refs/heads/master", "PATCH", {"sha": "tested", "force": False})
             if head == "tested" and result == "success":
                 downloads.update_master(change)
-                self.assertEqual(api.call_args_list[-2], advance)
+                self.assertEqual(api.call_args_list[-3:-1], [reported, advance])
+                self.assertNotIn("Optional", str(api.call_args_list))
             else:
                 with self.assertRaises(RuntimeError):
                     downloads.update_master(change)
                 self.assertNotIn(advance, api.call_args_list)
+                self.assertNotIn(reported, api.call_args_list)
             self.assertEqual(api.call_args_list[2], call("contents/README.md", "PUT", {**change, "branch": branch}))
             self.assertEqual(api.call_args_list[3], call("actions/workflows/ci.yml/dispatches", "POST", {"ref": branch}))
             self.assertEqual(api.call_args_list[-1], call(f"git/refs/heads/{branch}", "DELETE"))
