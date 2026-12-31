@@ -942,6 +942,22 @@ void c_lightmap_shadows_view::submit_visibility_and_render(float shadow_alpha, f
     D3DDevice_FlushHiZStencil(c_rasterizer::get_device(), (D3DFHZS_FLUSHTYPE)1);
     c_view::begin(this);
     rasterizer_setup_targets_shadow_generate(1, resolve_size, resolve_size);
+#if !defined(_XBOX) || defined(__clang__)
+    // The depth bias keeps what lies close to a surface, such as hair on a face, from shading it. PC shadow maps lost
+    // part of it. The Xbox's map is 24-bit fixed point, where the constant bias is the same at every depth. Here it is
+    // usually floating point, where a unit of bias shrinks towards the light, and heads kept about a quarter. The camera
+    // is orthographic, so move the depth by the same amount in its projection instead. The slope bias is per texel of
+    // the map, so a map sharper than the Xbox's 512 needs as much more.
+    const float k_constant_bias = 0.003f, k_slope_bias = 1.414f; // g_shadow_generate_*, rasterizer_states.cpp
+    render_projection biased_projection = rasterizer_projection;
+    biased_projection.projection_matrix[3][2] += k_constant_bias;
+    render_setup_window(&rasterizer_camera, &biased_projection);
+    union { float as_float; unsigned long as_dword; } slope_bias;
+    slope_bias.as_float = k_slope_bias * (float)c_rasterizer::render_globals.k_shadow_resolution / 512.0f;
+    c_rasterizer::set_z_buffer_mode(c_rasterizer::_z_buffer_mode_shadow_generate); // kept by the call below
+    D3DDevice_SetRenderState_DepthBias(c_rasterizer::get_device(), 0);
+    D3DDevice_SetRenderState_SlopeScaleDepthBias(c_rasterizer::get_device(), slope_bias.as_dword);
+#endif
     c_object_renderer::render_shadows_generate(c_rasterizer::_z_buffer_mode_shadow_generate);
     rectangle2d bounds;
     bounds.x0 = bounds.y0 = 0;

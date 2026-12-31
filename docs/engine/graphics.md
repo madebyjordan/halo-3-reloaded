@@ -49,7 +49,7 @@ A player's own weapon has its own camera ([`override_projection`](../../tu/graph
 
 - A moving object that fills much of the screen can be measured again after 3 frames, a tiny one only after about 60 ([`object_refresh_lighting`](../../tu/graphicslibxbox/render_objects_static_lighting.cpp#L1895)).
 - Each object casts one soft shadow along the main direction of its own light, so two objects next to each other can have shadows in slightly different directions ([`object_shadow_visible`](../../tu/graphicslibxbox/render_lightmap_shadows.cpp#L145)).
-- When too many shadows are needed, all of them fade out nearer to the camera ([`render`](../../tu/graphicslibxbox/render_lightmap_shadows.cpp#L1191)).
+- When too many shadows are needed, all of them fade out nearer to the camera ([`render`](../../tu/graphicslibxbox/render_lightmap_shadows.cpp#L1207)).
 
 ## Limits that can be seen
 
