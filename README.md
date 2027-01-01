@@ -58,16 +58,17 @@
 <h3 align="center">Standalone · Beta</h3>
 
 <p align="center">
-  <strong><a href="https://github.com/madebyjordan/halo-3-reloaded/releases/tag/v1.0.0-beta.18">v1.0.0-beta.18</a></strong> &nbsp;·&nbsp; 30 Dec 2026 &nbsp;·&nbsp; <strong>Newest</strong>
+  <strong><a href="https://github.com/madebyjordan/halo-3-reloaded/releases/tag/v1.0.0-beta.19">v1.0.0-beta.19</a></strong> &nbsp;·&nbsp; 1 Jan 2027 &nbsp;·&nbsp; <strong>Newest</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.18/Halo3-Setup.exe"><img src="docs/readme/windows-setup.svg" alt="Download v1.0.0-beta.18 for Windows · Installer"></a>
-  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.18/Halo3-Windows-Portable.zip"><img src="docs/readme/windows-zip.svg" alt="Download v1.0.0-beta.18 for Windows · Portable ZIP"></a>
-  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.18/Halo3-x86_64.AppImage"><img src="docs/readme/linux-appimage.svg" alt="Download v1.0.0-beta.18 for Linux · AppImage"></a>
-  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.18/Halo3-v1.0.0-beta.18-Linux-x86_64.tar.gz"><img src="docs/readme/linux-tar.svg" alt="Download v1.0.0-beta.18 for Linux · tar.gz"></a>
-  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.18/Halo3-macos-arm64.dmg"><img src="docs/readme/macos-arm64.svg" alt="Download v1.0.0-beta.18 for macOS · Apple silicon"></a>
-  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.18/Halo3-macos-x86_64.dmg"><img src="docs/readme/macos-intel.svg" alt="Download v1.0.0-beta.18 for macOS · Intel"></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.19/Halo3-Setup.exe"><img src="docs/readme/windows-setup.svg" alt="Download v1.0.0-beta.19 for Windows · Installer"></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.19/Halo3-Windows-Portable.zip"><img src="docs/readme/windows-zip.svg" alt="Download v1.0.0-beta.19 for Windows · Portable ZIP"></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.19/Halo3-x86_64.AppImage"><img src="docs/readme/linux-appimage.svg" alt="Download v1.0.0-beta.19 for Linux · AppImage"></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.19/Halo3-v1.0.0-beta.19-Linux-x86_64.tar.gz"><img src="docs/readme/linux-tar.svg" alt="Download v1.0.0-beta.19 for Linux · tar.gz"></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.19/Halo3-macos-arm64.dmg"><img src="docs/readme/macos-arm64.svg" alt="Download v1.0.0-beta.19 for macOS · Apple silicon"></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.19/Halo3-macos-x86_64.dmg"><img src="docs/readme/macos-intel.svg" alt="Download v1.0.0-beta.19 for macOS · Intel"></a>
+  <a href="https://github.com/madebyjordan/halo-3-reloaded/releases/download/v1.0.0-beta.19/Halo3-Reloaded-Android-arm64.apk"><img src="docs/readme/android-arm64.svg" alt="Download v1.0.0-beta.19 for Android · ARM64 APK"></a>
 </p>
 
 <!-- standalone-downloads:end -->
